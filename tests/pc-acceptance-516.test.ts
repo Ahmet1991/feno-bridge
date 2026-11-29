@@ -52,7 +52,7 @@ windowsOnly('T31: canonical allowed file URL opens but escapes, UNC and unsafe U
   const url=pathToFileURL(local).href;
   const calls:string[][]=[];
   const drive=win32.parse(folder).root;
-  const launch=createPcApplicationLauncher({authorizer:full(true,[drive]),
+  const launch=createPcApplicationLauncher({windowHelper:null,authorizer:full(true,[drive]),
     resolve:()=> 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     spawnApp:(_exe,args)=>{calls.push(args);}});
   expect(validatePcLaunchUrl(url,[drive],true)).toBe(url);
@@ -102,7 +102,7 @@ test('T34: selective ADB permission keeps the earlier limited key set',async()=>
 
 windowsOnly('launcher aliases normalize case and unknown bare names produce argument error',async()=>{
   const called:string[]=[];
-  const launch=createPcApplicationLauncher({authorizer:full(),
+  const launch=createPcApplicationLauncher({windowHelper:null,authorizer:full(),
     resolve:app=>{called.push(app);return 'C:\\Windows\\System32\\notepad.exe';},spawnApp:()=>{}});
   expect(await launch.launchPcApp('NOTEPAD')).toMatchObject({launched:true,app:'notepad.exe'});
   expect(await launch.launchPcApp('Chrome')).toMatchObject({launched:true,app:'chrome.exe'});

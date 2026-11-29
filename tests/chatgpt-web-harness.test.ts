@@ -20,6 +20,7 @@ import {
 } from "../src/adapters/chatgpt-web/native-compaction-control";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, withoutSupersededModelSwitchContracts } from "../src/adapters/chatgpt-web/prompt";
 import { MAX_CHATGPT_WEB_TURN_RETRIES } from "../src/adapters/chatgpt-web/retry-policy";
+import { REFUSED_IMAGE_NOTE, clearImageAttachmentRefusals } from "../src/adapters/chatgpt-web/refused-images";
 import { ChatGptTextFeed, ChatGptTraceFeed, ChatGptTurnSessions, chatGptCompactionSourceExecutionKey, chatGptInstructionLineage, chatGptThreadOwnershipKey, chatGptTurnExecutionKey, chatGptTurnSessions } from "../src/adapters/chatgpt-web/turn-execution";
 import { callTurnBroker, TurnBroker, type BrokerToolResult } from "../src/adapters/chatgpt-web/turn-broker";
 import { ChatGptExternalTurnProgress, ChatGptMirroredTurnProgress, chatGptExternalProgressIsLive, chatGptExternalToolCallsAreInFlight } from "../src/adapters/chatgpt-web/turn-progress";
@@ -5199,4 +5200,67 @@ test("attachments that share a name are refused before any upload", () => {
   expect(() => chatGptPromptFilePayloads({
     text: "iki ek", images: [image, { ...image }],
   } as Parameters<typeof chatGptPromptFilePayloads>[0])).toThrow("codex-tool-image-1 appears more than once");
+});
+
+test("a turn whose image ChatGPT refused is resent without it on the retry (28.11)", async () => {
+  // ChatGPT did not accept the screenshot a resumed turn carried, and Codex
+  // retried the identical request five times until the task died.
+  clearImageAttachmentRefusals();
+  const socketPath = brokerTestEndpoint(`cgw-refused-image-${process.pid}-${Date.now()}`);
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://refused-image-${Date.now()}`,
+    chatgptWeb: {
+      brokerSocketPath: socketPath,
+      localToolsEnabled: false,
+      solAvailable: true,
+      proAvailable: true,
+      maxMessageChars: 20_000,
+    } as CodexProviderConfig["chatgptWeb"],
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run.bind(worker);
+  const seen: Array<{ images: number; note: boolean }> = [];
+  (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+    const prepared = await turn.prepare();
+    try {
+      seen.push({ images: prepared.images.length, note: prepared.text.includes(REFUSED_IMAGE_NOTE) });
+      if (prepared.images.length > 0) throw new Error("ChatGPT did not accept all prompt attachments");
+      turn.onTextDelta("checked without the screenshot");
+      return "checked without the screenshot";
+    } finally {
+      prepared.release();
+    }
+  };
+  const png = `data:image/png;base64,${Buffer.from("refused-screenshot").toString("base64")}`;
+  const request = () => {
+    const value = rawWireRequest(environmentXml);
+    value.context.messages = [{
+      role: "user",
+      content: [{ type: "text", text: "Inspect the screenshot" }, { type: "image", imageUrl: png }],
+      timestamp: 2,
+    }];
+    return value;
+  };
+  const run = async () => {
+    const events: AdapterEvent[] = [];
+    try {
+      await createChatGptWebAdapter(provider).runTurn!(request(), { headers: new Headers() }, event => events.push(event));
+    } catch {
+      // The refused attempt fails; Codex retries the same request.
+    }
+    return events;
+  };
+  try {
+    const first = await run();
+    expect(seen[0]).toEqual({ images: 1, note: false });
+    const done = first.some(event => event.type === "done") ? first : await run();
+    expect(done.at(-1)).toMatchObject({ type: "done" });
+    expect(seen.at(-1)).toEqual({ images: 0, note: true });
+    expect(seen.filter(attempt => attempt.images > 0)).toHaveLength(1);
+  } finally {
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+    await TurnBroker.forSocket(socketPath).close();
+    clearImageAttachmentRefusals();
+  }
 });

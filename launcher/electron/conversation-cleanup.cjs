@@ -8,11 +8,21 @@ const fs = require("node:fs");
 
 const CHATGPT_ORIGIN = "https://chatgpt.com";
 const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SCRIPT_TIMED_OUT = Symbol("script timed out");
 const MAX_PENDING_CONVERSATIONS = 500;
 const MAX_DELETE_ATTEMPTS = 12;
 const DELETE_BATCH_SIZE = 10;
 // ChatGPT answers 429 after about thirty quick conversation reads; deletions are spaced well apart.
 const DELETE_SPACING_MS = 1500;
+// Electron's executeJavaScript never settles when the page navigates while the script runs. On
+// 27.11 a sweep started in the home view just before Feno reloaded it; that sweep never finished,
+// so every later sweep waited on it and no chat was deleted again until the launcher restarted
+// (98 chats by 28.11). A batch normally finishes in about 25 s.
+const DELETE_SCRIPT_BASE_TIMEOUT_MS = 30_000;
+
+function deleteScriptTimeoutMs(count, spacingMs) {
+  return DELETE_SCRIPT_BASE_TIMEOUT_MS + count * Math.max(Number(spacingMs) || 0, 1000) * 2;
+}
 
 function chatGptUrl(raw) {
   try {
@@ -107,6 +117,7 @@ function createConversationCleanup({
   writeFileAtomic,
   now = Date.now,
   spacingMs = DELETE_SPACING_MS,
+  scriptTimeoutMs = deleteScriptTimeoutMs,
 }) {
   if (typeof file !== "string" || typeof writeFileAtomic !== "function") {
     throw new Error("Conversation cleanup storage is unavailable");
@@ -152,17 +163,35 @@ function createConversationCleanup({
         if (!contents || contents.isDestroyed?.() || !chatGptUrl(contents.getURL?.())) {
           return { deleted: 0, failed: 0, skipped: "no_chatgpt_page" };
         }
+        // A loading page makes executeJavaScript wait for the load to stop; try the next sweep.
+        if (contents.isLoadingMainFrame?.() === true) return { deleted: 0, failed: 0, skipped: "page_loading" };
         const ids = [...pending.keys()].filter(id => !isOwnedByOpenTab(id)).slice(0, DELETE_BATCH_SIZE);
         if (ids.length === 0) return { deleted: 0, failed: 0 };
         let results;
+        let timer;
+        const timeoutMs = scriptTimeoutMs(ids.length, spacingMs);
         try {
-          results = await contents.executeJavaScript(deleteConversationsScript(ids, spacingMs), true);
+          results = await Promise.race([
+            contents.executeJavaScript(deleteConversationsScript(ids, spacingMs), true),
+            new Promise(resolve => {
+              timer = setTimeout(() => resolve(SCRIPT_TIMED_OUT), timeoutMs);
+              timer.unref?.();
+            }),
+          ]);
         } catch (error) {
           logger?.warn?.("browser.owned_conversations_delete_failed", {
             count: ids.length,
             message: error instanceof Error ? error.message : String(error),
           });
           return { deleted: 0, failed: ids.length };
+        } finally {
+          clearTimeout(timer);
+        }
+        if (results === SCRIPT_TIMED_OUT) {
+          // The outcome is unknown, so no attempt is counted: a chat the page did delete answers 404
+          // on the next sweep and is then removed from the ledger.
+          logger?.warn?.("browser.owned_conversations_delete_failed", { count: ids.length, reason: "timeout", timeoutMs });
+          return { deleted: 0, failed: ids.length, timedOut: true };
         }
         let deleted = 0;
         let failed = 0;

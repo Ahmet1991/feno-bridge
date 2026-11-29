@@ -155,14 +155,70 @@ test("browser host records only chats its running automatic tabs create and swee
   recorded.splice(1);
 
   host.turnTabs.set(tab.id, tab);
+  assert.equal(BrowserHost.prototype.sweepOwnedConversations.call(host, 0, true), null,
+    "no cleanup request is sent when every pending chat belongs to an open tab");
+  assert.deepEqual(swept, []);
+  recorded.push(id(9));
   await BrowserHost.prototype.sweepOwnedConversations.call(host, 0, true);
-  assert.deepEqual(swept.at(-1), { url: "https://chatgpt.com/?temporary-chat=true", owned: [true] });
+  assert.deepEqual(swept.at(-1), { url: "https://chatgpt.com/?temporary-chat=true", owned: [true, false] });
   host.turnTabs.delete(tab.id);
   assert.equal(BrowserHost.prototype.sweepOwnedConversations.call(host, 1000), null, "throttled between regular sweeps");
   await BrowserHost.prototype.sweepOwnedConversations.call(host, 10 * 60 * 1000);
-  assert.deepEqual(swept.at(-1).owned, [false]);
+  assert.deepEqual(swept.at(-1).owned, [false, false]);
   host.view.webContents.getURL = () => "data:text/html,idle";
   const ready = { status: "ready", view: { webContents: { getURL: () => `https://chatgpt.com/c/${id(5)}`, isDestroyed: () => false } } };
   host.turnTabs.set("t2", ready);
   assert.equal(BrowserHost.prototype.ownedConversationCleanupPage.call(host), ready.view.webContents);
+});
+
+test("a page script that never settles times out, so later sweeps still delete", async () => {
+  // 27.11: Feno navigated the page while a batch ran; executeJavaScript never settled and every
+  // later sweep waited on it until the launcher restarted.
+  const logged = [];
+  const logger = { info: (event, detail) => logged.push([event, detail]), warn: (event, detail) => logged.push([event, detail]) };
+  const cleanup = createConversationCleanup({ file: tempFile(), logger, writeFileAtomic, spacingMs: 0, scriptTimeoutMs: () => 20 });
+  cleanup.record(id(1));
+  cleanup.record(id(2));
+  const hung = { getURL: () => "https://chatgpt.com/", isDestroyed: () => false, executeJavaScript: () => new Promise(() => {}) };
+  assert.deepEqual(await cleanup.sweep(hung), { deleted: 0, failed: 2, timedOut: true });
+  assert.deepEqual(cleanup.pendingIds(), [id(1), id(2)]);
+  assert.ok(logged.some(([event, detail]) => event === "browser.owned_conversations_delete_failed" && detail.reason === "timeout"));
+  // The outcome was unknown, so no attempt counted; a chat the page did delete reads 404 next time.
+  assert.deepEqual(await cleanup.sweep(page(ids => ids.map(value => ({ id: value, status: value === id(1) ? 404 : 200 })))), { deleted: 2, failed: 0 });
+  assert.deepEqual(cleanup.pendingIds(), []);
+});
+
+test("a loading page is skipped without sending the batch", async () => {
+  const cleanup = createConversationCleanup({ file: tempFile(), writeFileAtomic, spacingMs: 0 });
+  cleanup.record(id(1));
+  const loading = { ...page(200), isLoadingMainFrame: () => true };
+  assert.equal((await cleanup.sweep(loading)).skipped, "page_loading");
+  assert.deepEqual(loading.scripts, []);
+  assert.deepEqual(cleanup.pendingIds(), [id(1)]);
+  assert.deepEqual(await cleanup.sweep(page(200)), { deleted: 1, failed: 0 });
+});
+
+test("after a batch times out in the shared page, the next batch runs in a private page", async () => {
+  const pending = [id(1)];
+  const used = [];
+  let closed = 0;
+  const shared = { getURL: () => "https://chatgpt.com/", isDestroyed: () => false };
+  const isolated = { getURL: () => "https://chatgpt.com/?temporary-chat=true", isDestroyed: () => false };
+  const outcomes = [{ deleted: 0, failed: 1, timedOut: true }, { deleted: 1, failed: 0 }, { deleted: 0, failed: 0 }];
+  const host = {
+    turnTabs: new Map(),
+    logger: { info() {}, warn() {} },
+    view: { webContents: shared },
+    conversationCleanup: {
+      pendingIds: () => pending,
+      sweep: async contents => { used.push(contents === shared ? "shared" : "private"); return outcomes.shift(); },
+    },
+    browserInteractionMode: () => "automatic",
+    createOwnedConversationCleanupPage: async () => ({ contents: isolated, close: () => { closed += 1; } }),
+  };
+  await BrowserHost.prototype.sweepOwnedConversations.call(host, 0, true);
+  await BrowserHost.prototype.sweepOwnedConversations.call(host, 0, true);
+  await BrowserHost.prototype.sweepOwnedConversations.call(host, 0, true);
+  assert.deepEqual(used, ["shared", "private", "shared"]);
+  assert.equal(closed, 1, "the private page is closed after its batch");
 });

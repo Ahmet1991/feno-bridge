@@ -83,6 +83,7 @@ export function createDefaultPcRuntime(){
     ...(files&&configured?{browserOptions:{directory:join(layout.directory,'pc-browser-profile'),
       ensureDirectory:(directory:string)=>files.ensurePrivateDirectory(directory)}}:{}),
     history:files&&configured?createPcJobHistory({directory:layout.directory,profileId,files}):undefined,
+    ...(files?{inspectProcess:(pid:number)=>files.inspectProcess(pid)}:{}),
     coordinationReady,
     devMode:()=>profileId==='pc2-dev'?'active':retirementStore?.read()===true?'retired':'unknown',
     runnerDirectory:layout.directory,

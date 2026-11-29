@@ -21,6 +21,7 @@ import { namespacedToolName, type AdapterEvent, type CodexContentPart, type Code
 import type { ProviderAdapter } from "../base";
 import { parseDataUrl } from "../image";
 import { toolImageReachesRunningMessage, toolImagesNeedingDelivery } from "./tool-images";
+import { imageAttachmentRefused, isImageAttachmentRefusal, recordImageAttachmentRefusal, withoutRequestImages } from "./refused-images";
 import { describeCauseChain } from "../../lib/errors";
 import { ChatGptWebAdapterError } from "./adapter-error";
 import { ChatGptBrowserWorker } from "./browser-worker";
@@ -696,6 +697,21 @@ export function createChatGptWebAdapter(
       onCompactionProgress?: (kind: "submitted" | "multipart" | "heartbeat") => void;
     } = {},
   ): ChatGptTurnRuntime => {
+    // A retry of a turn whose images ChatGPT refused goes without them (refused-images.ts).
+    if (imageAttachmentRefused(traceId)) {
+      const stripped = withoutRequestImages(parsed);
+      if (stripped.replaced > 0) {
+        console.warn(
+          `[chatgpt-web] browser turn ${traceId} resends without ${stripped.replaced} image(s) ChatGPT did not accept`,
+        );
+        parsed = stripped.parsed;
+      }
+    }
+    const recordImageRefusal = (error: unknown): void => {
+      if (isImageAttachmentRefusal(error) && countChatGptContextImages(parsed.context.messages) > 0) {
+        recordImageAttachmentRefusal(traceId);
+      }
+    };
     const manualRequest = isChatGptWebZeroRiskBackendModel(parsed.modelId);
     if (manualRequest !== manualInteraction) {
       throw new Error(
@@ -1007,6 +1023,7 @@ export function createChatGptWebAdapter(
           onLunaCheckpoint: captureCheckpoint,
         } : {}),
       })), browserAbort);
+      void browserTurn.browser.catch(recordImageRefusal);
       return {
         mode: "read-only",
         browser: browserTurn.browser,
@@ -1082,6 +1099,7 @@ export function createChatGptWebAdapter(
       } : {}),
     }))), browserAbort);
     void browserTurn.browser.catch(error => {
+      recordImageRefusal(error);
       if (!tokenSettled) {
         tokenSettled = true;
         token.reject(error instanceof Error ? error : new Error(String(error)));

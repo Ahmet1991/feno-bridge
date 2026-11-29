@@ -711,7 +711,9 @@ class BrowserHost {
     this.bindShellZoomShortcuts(view.webContents);
     this.bindTurnContents(tab);
     try {
-      await loadCommittedBrowserSurface(view.webContents, IDLE_BROWSER_URL);
+      // A new renderer can miss the idle document's commit window while other tabs are busy
+      // (28.11: a Codex task died 45 s after start). The primary view already retries this.
+      await initializeBrowserWithRetry(view.webContents, this.logger);
       await this.markTurnTabSurface(tab);
       tab.initializingSurface = false;
     } catch (error) {
@@ -793,7 +795,7 @@ class BrowserHost {
   async initializeManualTurnTab(tab) {
     const contents = tab.view.webContents;
     try {
-      await loadCommittedBrowserSurface(contents, IDLE_BROWSER_URL);
+      await initializeBrowserWithRetry(contents, this.logger);
     } catch (error) {
       if (this.turnTabs.get(tab.id) !== tab || contents.isDestroyed()) return;
       this.logger.error("browser.manual_tab_initialization_failed", {
@@ -1916,15 +1918,21 @@ class BrowserHost {
     if (!force && now - (this.lastOwnedConversationSweepAt ?? 0) < OWNED_CONVERSATION_SWEEP_MS) return null;
     this.lastOwnedConversationSweepAt = now;
     let temporary;
+    // After a batch timed out in a shared page (Feno may have navigated it mid-script), the next
+    // batch runs in a private page that nothing else navigates.
+    const preferIsolated = this.preferIsolatedConversationCleanupPage === true;
+    this.preferIsolatedConversationCleanupPage = false;
     const work = async () => {
-      let page = existingPage;
+      let page = preferIsolated ? null : existingPage;
       if (!page) {
         temporary = await this.createOwnedConversationCleanupPage();
-        page = temporary?.contents;
+        page = temporary?.contents ?? existingPage;
       }
       if (!page) return null;
       // The existing cleanup ledger remains the sole authority for deletion.
-      return await cleanup.sweep(page, ownedByOpenTab);
+      const result = await cleanup.sweep(page, ownedByOpenTab);
+      this.preferIsolatedConversationCleanupPage = result?.timedOut === true && !temporary;
+      return result;
     };
     this.ownedConversationSweepInFlight = work().catch(error => {
       this.logger?.warn?.("browser.owned_conversations_sweep_failed", { errorType: error?.name || "Error" });

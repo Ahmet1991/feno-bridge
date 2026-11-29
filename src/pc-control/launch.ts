@@ -92,7 +92,8 @@ export function createPcApplicationLauncher(options: {
   authorizer: PcAuthorizer;
   resolve?: (app: PcLaunchableApp) => string | undefined;
   spawnApp?: (executable: string, args: string[]) => void | number | Promise<void | number>;
-  windowHelper?: PcWindowsHelper;
+  // Explicit null isolates callers with a simulated spawn from the real desktop.
+  windowHelper?: PcWindowsHelper | null;
   signal?: AbortSignal;
 }) {
   const resolve = options.resolve ?? resolveTrustedPcApplication;
@@ -115,7 +116,7 @@ export function createPcApplicationLauncher(options: {
       resolve(child.pid);
     });
   }));
-  const windowHelper=options.windowHelper??(pcWindowsHelperStatus().available?invokePackagedWindowsHelper:undefined);
+  const windowHelper=options.windowHelper===null?undefined:options.windowHelper??(pcWindowsHelperStatus().available?invokePackagedWindowsHelper:undefined);
   type LaunchWindow={id:string;title:string;processName:string;processId?:number};
   async function listed(app:string):Promise<LaunchWindow[]>{
     if(!windowHelper)return [];

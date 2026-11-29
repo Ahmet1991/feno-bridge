@@ -28,7 +28,7 @@ test('full grant supports fixed drive roots only for normal profile and all perm
 test('full grant allows unknown executable while selective grant rejects it',async()=>{
   const auth=new PcAuthorizer({profileId:'pc2-normal'});auth.setGrantFromLocalApproval(grant);
   const launched:string[]=[];
-  const run=createPcApplicationLauncher({authorizer:auth,resolve:app=>app==='paint.exe'?'C:\\Windows\\System32\\paint.exe':undefined,
+  const run=createPcApplicationLauncher({windowHelper:null,authorizer:auth,resolve:app=>app==='paint.exe'?'C:\\Windows\\System32\\paint.exe':undefined,
     spawnApp:async executable=>{launched.push(executable);}});
   expect(await run.launchPcApp('paint.exe')).toEqual({launched:true,app:'paint.exe'});
   expect(launched).toHaveLength(1);
@@ -106,7 +106,7 @@ test.skipIf(process.platform!=='win32')('full access Notepad accepts an approved
   const auth=new PcAuthorizer({profileId:'pc2-normal'});
   auth.setGrantFromLocalApproval({...grant,id:'full-access-notepad',roots:[root.slice(0,3)]});
   const launched:string[][]=[];
-  const app=createPcApplicationLauncher({authorizer:auth,
+  const app=createPcApplicationLauncher({windowHelper:null,authorizer:auth,
     resolve:()=> 'C:\\Windows\\System32\\notepad.exe',spawnApp:async(_exe,args)=>{launched.push(args);}});
   expect(await app.launchPcApp('notepad.exe',undefined,file)).toMatchObject({launched:true});
   expect(launched).toEqual([[file]]);

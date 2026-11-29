@@ -132,13 +132,17 @@ export interface LauncherSnapshot {
 
 export interface LauncherApi {
   pcStatus():Promise<PcControlStatus>;
-  pcCodexTaskFlag(key:'pcCodexTasks'|'pcCodexTasksConfirm',value:boolean):Promise<PcControlStatus>;
+  pcCodexTaskFlag(key:'pcCodexTasks'|'pcCodexTasksConfirm'|'pcCodexTasksAutoResume',value:boolean):Promise<PcControlStatus>;
   pcCodexTasks():Promise<PcCodexTaskActivity[]>;
   pcCodexTaskStop(id:string):Promise<boolean>;
+  pcAutoResumeStatus?():Promise<PcAutoResumeBinding|null>;
+  pcAutoResumeArm?(taskId:string,url:string):Promise<PcAutoResumeBinding>;
+  pcAutoResumeDisable?():Promise<boolean>;
   pcPickRoot():Promise<string|null>;
   pcApprove(selection:PcApprovalSelection):Promise<PcControlStatus>;
   pcRevoke():Promise<PcControlStatus>;
   pcDisableFullAccess():Promise<PcControlStatus>;
+  pcAllowAll():Promise<PcControlStatus>;
   pcRetireDev(retired:boolean):Promise<PcControlStatus>;
   pcChromeToggle(enabled:boolean):Promise<{enabled:boolean;connected:boolean;version:string|null}>;
   pcChromeFolder():Promise<boolean>;
@@ -207,10 +211,11 @@ export interface LauncherApi {
 
 export type PcCorePermission='files.read'|'files.write'|'jobs'|'terminal.exec'|'screen.read'|'desktop.input'|'desktop.advanced'|'apps.launch'|'screen.full'|'adb'|'runner'|'browser'|'chrome.user'|'codex.tasks';
 export interface PcCodexTaskActivity {taskId:string;title:string;startedAt:number;subagentsStarted:number}
+export interface PcAutoResumeBinding {taskId:string;url:string;tabId:number;expiresAt:number;delivery:'pending'|'claimed'|'delivered'|'needs_review'|'disabled';expired?:boolean;followingUntil?:number;automatic?:boolean}
 export interface PcApprovalSelection {durationMs:number|null;roots:string[];permissions:PcCorePermission[];allowedApps:string[]}
 export interface PcControlStatus {
   enabled:boolean;available:boolean;profileId?:'pc2-normal'|'pc2-dev';expiresAt?:number|null;fullAccess?:boolean;
-  pcCodexTasks?:boolean;pcCodexTasksConfirm?:boolean;
+  pcCodexTasks?:boolean;pcCodexTasksConfirm?:boolean;pcCodexTasksAutoResume?:boolean;allowAllSupported?:boolean;
   coordinationReady?:boolean;lastAutoStop?:{at:number;reason:string;code:string};
   devMode?:'not-installed'|'retired'|'running'|'compatible'|'unverified';devRetired?:boolean;
   roots:string[];permissions:PcCorePermission[];allowedApps:string[];permanentApprovalSaved?:boolean;persistentRevocationPending?:boolean;

@@ -1816,6 +1816,38 @@ code {
   font-variant-numeric: tabular-nums;
 }
 
+/* Task controls have two columns; the log rows above have a leading status dot. */
+.activity-row.pc-task-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.pc-task-row > button {
+  width: auto;
+  min-width: 100px;
+  padding-inline: 12px;
+}
+.pc-task-row strong, .pc-task-row span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.activity-row.pc-task-form {
+  grid-template-columns: minmax(0, 1fr);
+  padding-bottom: 12px;
+  gap: 8px;
+}
+.pc-task-form label {
+  display: block;
+  margin-bottom: 10px;
+}
+.pc-task-form input, .pc-task-form select {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin-top: 4px;
+}
+.pc-task-form > button {
+  justify-self: start;
+}
+
 .surface-empty {
   display: flex;
   min-height: 180px;

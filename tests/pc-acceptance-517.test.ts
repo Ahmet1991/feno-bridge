@@ -42,7 +42,7 @@ test('T24: selective input retains its strict character policy',async()=>{
 test.skipIf(process.platform!=='win32')('T23: missing Notepad document has file-not-found code, existing document launches',async()=>{
   const folder=realpathSync.native(mkdtempSync(join(tmpdir(),'pc2-t23-')));
   const existing=join(folder,'exists.txt');writeFileSync(existing,'ok');
-  const launch=createPcApplicationLauncher({authorizer:approved(true,folder),resolve:()=> 'C:\\Windows\\System32\\notepad.exe',spawnApp:()=>{}});
+  const launch=createPcApplicationLauncher({windowHelper:null,authorizer:approved(true,folder),resolve:()=> 'C:\\Windows\\System32\\notepad.exe',spawnApp:()=>{}});
   await expect(launch.launchPcApp('notepad',undefined,join(folder,'missing.txt')))
     .rejects.toMatchObject({code:'pc_file_not_found'});
   expect(await launch.launchPcApp('notepad',undefined,existing)).toMatchObject({launched:true});

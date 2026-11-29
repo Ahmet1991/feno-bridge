@@ -11,16 +11,25 @@ function chromeDirectory(env=process.env) {
 }
 function createChromeBroker({version,directory,files,isAuthorized,audit=()=>{},clock=Date.now}) {
   const token=crypto.randomBytes(32).toString('hex'), descriptor=path.join(directory,descriptorName);
-  let enabled=false, defaultPending=false, client, pending, reloadVersion, closed=false;
+  let enabled=false, defaultPending=false, client, reloadVersion, closed=false;
+  const pending=new Map();
   const saved=path.join(directory,'enabled.json');
   const validClient=()=>client&&clock()-client.seen<TTL&&client.version===version;
-  function finish(result) {
-    if(!pending)return;
-    const p=pending;pending=undefined;clearTimeout(p.timer);p.resolve(result);
+  function finish(command,result) {
+    if(pending.get(command.lane)!==command)return;
+    pending.delete(command.lane);clearTimeout(command.timer);command.resolve(result);
   }
   function permitted(){try{return isAuthorized()===true;}catch{return false;}}
-  function gate(){if(!permitted())return 'pc_access_denied';if(!enabled)return 'pc_chrome_disabled';if(!validClient())return 'pc_chrome_not_connected';}
-  function revoke(code){finish(error(code));}
+  function gate(){if(closed||!permitted())return 'pc_access_denied';if(!enabled)return 'pc_chrome_disabled';if(!validClient())return 'pc_chrome_not_connected';}
+  function guardAllows(guard){try{return !guard||guard()===true;}catch{return false;}}
+  function pendingGate(command){return gate()||(!guardAllows(command.guard)?'pc_access_denied':undefined);}
+  function revoke(code){for(const command of pending.values())finish(command,error(code));}
+  function dropUnauthorized(){
+    for(const command of pending.values()){
+      const code=pendingGate(command);if(code)finish(command,error(code));
+    }
+  }
+  const findSent=id=>[...pending.values()].find(command=>command.sent&&command.id===id);
   function setEnabled(value){if(typeof value!=='boolean')throw Error('pc_invalid_argument');defaultPending=false;enabled=value;if(!value)revoke('pc_chrome_disabled');return status();}
   function status(){return {enabled,connected:!!validClient(),version:client&&clock()-client.seen<TTL?client.version:null};}
   async function read(req){
@@ -33,6 +42,22 @@ function createChromeBroker({version,directory,files,isAuthorized,audit=()=>{},c
     return provided.length===expected.length&&crypto.timingSafeEqual(provided,expected);
   }
   function reply(res,data,status=200){if(!res.destroyed&&!res.headersSent){res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(data));}}
+  async function submit(action,args,{res,guard,lane='user'}={}){
+    const code=gate();if(code)return error(code);
+    if(!guardAllows(guard))return error('pc_access_denied');
+    if(pending.has(lane))return error('pc_chrome_busy');
+    if(!['tabs','open','navigate','read','find','computer','click','type','close','go','form','upload','js','console','network'].includes(action)||!args||typeof args!=='object'||Array.isArray(args))return error('pc_invalid_argument');
+    const timeout=Math.min(60,Math.max(1,Number(args.timeoutSeconds)||30))*1000;
+    const result=await new Promise(resolve=>{
+      const command={id:crypto.randomUUID(),action,args,guard,lane,resolve,sent:false,
+        timer:setTimeout(()=>finish(command,error('pc_chrome_timeout')),timeout)};
+      pending.set(lane,command);
+      res?.on('close',()=>finish(command,error('pc_chrome_timeout')));
+    });
+    const domain=typeof result.data?.domain==='string'&&/^[a-z0-9.:[\]-]{1,253}$/i.test(result.data.domain)?result.data.domain:undefined;
+    try{audit({tool:'pc_chrome_'+action,outcome:result.ok?'ok':'error',...(domain?{domain}:{})});}catch{}
+    return result;
+  }
   const server=http.createServer(async(req,res)=>{
     if(closed||req.method!=='POST'||!authenticated(req)||req.headers.origin||req.headers.host!==('127.0.0.1:'+server.address()?.port)){reply(res,error('pc_access_denied'),403);return;}
     try {
@@ -51,23 +76,33 @@ function createChromeBroker({version,directory,files,isAuthorized,audit=()=>{},c
         if(defaultPending&&permitted()){
           files.writePrivateAtomic(saved,Buffer.from(JSON.stringify({enabled:true})));setEnabled(true);
         }
-        const code=gate();if(code){revoke(code);reply(res,{type:'idle'});return;}
-        if(pending&&!pending.sent){pending.sent=true;reply(res,{type:'command',id:pending.id,action:pending.action,args:pending.args});}
-        else reply(res,{type:'idle'});
+        dropUnauthorized();
+        const command=[b.userBusy===true?undefined:pending.get('user'),
+          b.autoResumeBusy===true?undefined:pending.get('auto-resume')].find(entry=>entry&&!entry.sent);
+        if(command){
+          const {id,action,args,lane}=command;command.sent=true;
+          reply(res,{type:'command',id,action,args,lane});
+        }else reply(res,{type:'idle'});
         return;
       }
       if(req.url==='/heartbeat'){
-        if(client?.session===b.session)client.seen=clock();
-        if(client?.session===b.session&&pending?.id===b.id&&pending.sent&&enabled&&permitted()){
-          client.seen=clock();reply(res,{type:'continue'});return;
+        if(client?.session===b.session){
+          client.seen=clock();
+          const command=findSent(b.id);
+          if(command){
+            const code=pendingGate(command);
+            if(!code){reply(res,{type:'continue'});return;}
+            finish(command,error(code));
+          }
         }
         reply(res,{type:'cancel'});return;
       }
       if(req.url==='/result'){
-        if(client?.session===b.session&&pending?.id===b.id&&pending.sent){
-          const code=gate();if(code)revoke(code);
-          else if(b.ok===true&&b.data&&typeof b.data==='object')finish({ok:true,data:b.data});
-          else finish({...error(typeof b.code==='string'&&/^pc_(chrome_[a-z_]+|invalid_argument)$/.test(b.code)?b.code:'pc_chrome_operation_failed'),...(typeof b.reason==='string'?{reason:b.reason.slice(0,4000)}:{})});
+        const command=client?.session===b.session?findSent(b.id):undefined;
+        if(command){
+          const code=pendingGate(command);if(code)finish(command,error(code));
+          else if(b.ok===true&&b.data&&typeof b.data==='object')finish(command,{ok:true,data:b.data});
+          else finish(command,{...error(typeof b.code==='string'&&/^pc_(chrome_[a-z_]+|invalid_argument)$/.test(b.code)?b.code:'pc_chrome_operation_failed'),...(typeof b.reason==='string'?{reason:b.reason.slice(0,4000)}:{})});
         }
         reply(res,{ok:true});return;
       }
@@ -76,28 +111,20 @@ function createChromeBroker({version,directory,files,isAuthorized,audit=()=>{},c
         reply(res,{ok:true});return;
       }
       if(req.url==='/command'){
-        const code=gate();if(code){reply(res,error(code));return;}
-        if(pending){reply(res,error('pc_chrome_busy'));return;}
-        if(!['tabs','open','navigate','read','find','computer','click','type','close','go','form','upload','js','console','network'].includes(b.action)||!b.args||typeof b.args!=='object'||Array.isArray(b.args)){
-          reply(res,error('pc_invalid_argument'));return;
-        }
-        const timeout=Math.min(60,Math.max(1,Number(b.args.timeoutSeconds)||30))*1000;
-        const result=await new Promise(resolve=>{
-          const id=crypto.randomUUID();
-          pending={id,action:b.action,args:b.args,resolve,sent:false,timer:setTimeout(()=>finish(error('pc_chrome_timeout')),timeout)};
-          res.on('close',()=>{if(pending?.id===id)finish(error('pc_chrome_timeout'));});
-        });
-        const domain=typeof result.data?.domain==='string'&&/^[a-z0-9.:[\]-]{1,253}$/i.test(result.data.domain)?result.data.domain:undefined;
-        try{audit({tool:'pc_chrome_'+b.action,outcome:result.ok?'ok':'error',...(domain?{domain}:{})});}catch{}
-        reply(res,result);return;
+        reply(res,await submit(b.action,b.args,{res}));return;
       }
       reply(res,error('pc_invalid_argument'),404);
       }catch{reply(res,error('pc_invalid_argument'),400);}
   });
   server.requestTimeout=70000;server.headersTimeout=10000;server.maxHeadersCount=20;
-  const watchdog=setInterval(()=>{const code=gate();if(code)revoke(code);},500);watchdog.unref?.();
+  const watchdog=setInterval(dropUnauthorized,500);watchdog.unref?.();
   return {
     status,setEnabled,
+    // Launcher-internal only. Same authorization and native client, separate command slot.
+    autoResumeCommand(action,args,guard){
+      if(!['tabs','js'].includes(action)||typeof guard!=='function')return Promise.resolve(error('pc_access_denied'));
+      return submit(action,args,{guard,lane:'auto-resume'});
+    },
     async start(){
       files.ensurePrivateDirectory(directory);
       try{enabled=JSON.parse(files.readPrivateFile(saved,1024).toString('utf8')).enabled===true;}catch{enabled=false;try{fs.lstatSync(saved);}catch(e){defaultPending=e.code==='ENOENT';}}

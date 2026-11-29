@@ -11,7 +11,8 @@ const {createPcHeartbeatGuard,transient,errorDetail,safeCode}=require('./pc-hear
 const {createPcDevRetirementStore}=require('./pc-dev-retirement.cjs');
 const {pcRuntimePaths}=require('./pc-runtime-paths.cjs');
 const {createChromeBroker}=require('./chrome-broker.cjs');
-const {codexTaskDirectory,runningRecords,requestCancel,pendingApprovals,respond}=require('./pc-codex-task-files.cjs');
+const {codexTaskDirectory,records:taskRecords,runningRecords,requestCancel,pendingApprovals,respond}=require('./pc-codex-task-files.cjs');
+const {createAutoResume,conversation,chatProbeCode}=require('./auto-resume.cjs');
 const deny=()=>new Error('pc_access_denied');
 async function listWindowsFixedDrives(){
   if(process.platform!=='win32')throw deny();
@@ -23,15 +24,24 @@ function readPcConfig(configPath){
   const raw=fs.readFileSync(configPath,'utf8');
   if(Buffer.byteLength(raw)>256*1024)throw deny();
   const json=JSON.parse(raw.replace(/^\uFEFF/,''));
-  if(!json||typeof json!=='object'||Array.isArray(json)||['pcFullAccess','pcCodexTasks','pcCodexTasksConfirm'].some(key=>json[key]!==undefined&&typeof json[key]!=='boolean'))throw deny();
+  if(!json||typeof json!=='object'||Array.isArray(json)||['pcFullAccess','pcCodexTasks','pcCodexTasksConfirm','pcCodexTasksAutoResume'].some(key=>json[key]!==undefined&&typeof json[key]!=='boolean'))throw deny();
   return json;
 }
 const readFullFlag=configPath=>readPcConfig(configPath).pcFullAccess===true;
 function writeTaskFlag(configPath,key,value){
   const config=readPcConfig(configPath);
-  if(!['pcCodexTasks','pcCodexTasksConfirm'].includes(key)||typeof value!=='boolean'||config.purpose==='dev-harness')throw deny();
+  if(!['pcCodexTasks','pcCodexTasksConfirm','pcCodexTasksAutoResume'].includes(key)||typeof value!=='boolean'||config.purpose==='dev-harness')throw deny();
   config[key]=value;
   const stage=path.join(path.dirname(configPath),'.pc-codex-tasks-'+randomUUID()+'.tmp');
+  const bom=fs.readFileSync(configPath,'utf8').startsWith('\uFEFF')?'\uFEFF':'';
+  try{fs.writeFileSync(stage,bom+JSON.stringify(config,null,2)+'\n',{encoding:'utf8',flag:'wx',mode:0o600});fs.renameSync(stage,configPath);}
+  finally{try{fs.unlinkSync(stage);}catch{}}
+}
+function writeAllowAllFlags(configPath){
+  const config=readPcConfig(configPath);
+  if(config.purpose==='dev-harness')throw deny();
+  Object.assign(config,{pcFullAccess:true,pcCodexTasks:true,pcCodexTasksAutoResume:true,pcCodexTasksConfirm:false});
+  const stage=path.join(path.dirname(configPath),'.pc-allow-all-'+randomUUID()+'.tmp');
   const bom=fs.readFileSync(configPath,'utf8').startsWith('\uFEFF')?'\uFEFF':'';
   try{fs.writeFileSync(stage,bom+JSON.stringify(config,null,2)+'\n',{encoding:'utf8',flag:'wx',mode:0o600});fs.renameSync(stage,configPath);}
   finally{try{fs.unlinkSync(stage);}catch{}}
@@ -47,19 +57,82 @@ function disableFullFlag(configPath){
     fs.renameSync(stage,configPath);
   }finally{try{fs.unlinkSync(stage);}catch{}}
 }
+// The chat may show its task receipt long after the start call, while it keeps working.
+// Look for it on every heartbeat at first, then less often for as long as the task runs.
+const AUTO_ARM_FAST_MS=90000,AUTO_ARM_SLOW_POLL_MS=15000;
+// A task can end before its chat is found (28.11: a tab bootstrap failure ended one in 45 s).
+// Keep looking for its chat a while after the end, so the failure still reaches the chat.
+const AUTO_ARM_ENDED_WINDOW_MS=10*60000;
+function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,authorized,resume,command,clock=Date.now,audit=()=>{}}){
+  let pending;const reasons=new Map(),probed=new Map();
+  function candidates(){const live=activeTasks(),ids=new Set(live.map(t=>t.taskId));return [...live,...endedTasks().filter(t=>!ids.has(t.taskId))];}
+  function report(taskId,reason){if(reasons.get(taskId)===reason)return;reasons.set(taskId,reason);try{audit({action:'auto_resume_auto_arm',outcome:'skipped',reason});}catch{}}
+  async function poll(){
+    if(!enabled()||!authorized())return;
+    const tasks=candidates();
+    for(const id of reasons.keys())if(!tasks.some(t=>t.taskId===id))reasons.delete(id);
+    for(const id of probed.keys())if(!tasks.some(t=>t.taskId===id))probed.delete(id);
+    for(const task of tasks){
+      const now=clock(),prior=resume.status();
+      if(prior?.taskId===task.taskId)continue;
+      if(now-task.startedAt>=AUTO_ARM_FAST_MS&&now-(probed.get(task.taskId)??-Infinity)<AUTO_ARM_SLOW_POLL_MS)continue;
+      if(prior&&!prior.expired&&['pending','claimed'].includes(prior.delivery)){report(task.taskId,'binding_exists');continue;}
+      // Let the existing explicitly granted follow binding select its own next task.
+      if(prior?.followingUntil&&!prior.expired&&prior.delivery==='delivered'&&resume.followsSession(task.sourceSession))continue;
+      const guard=()=>enabled()&&authorized()&&candidates().some(t=>t.taskId===task.taskId);
+      probed.set(task.taskId,now);
+      try{
+        const tabs=await command('tabs',{timeoutSeconds:10},guard);
+        if(!tabs?.ok){report(task.taskId,'chrome_unavailable');continue;}
+        const found=[];let unknown=false;
+        for(const tab of (tabs.data.windows||[]).flatMap(w=>w.tabs||[]).filter(t=>t.domain==='chatgpt.com'&&!t.sleeping)){
+          if(!guard())break;
+          let reply;
+          try{reply=await command('js',{tabId:tab.tabId,code:chatProbeCode(task.sourceSession?task.taskId:undefined),timeoutSeconds:5,maxChars:1000},guard);}
+          catch{unknown=true;continue;}
+          if(!reply?.ok){unknown=true;continue;}
+          let info;try{info=JSON.parse(reply.data.json);}catch{unknown=true;continue;}
+          if(typeof info?.url!=='string'||typeof info.busy!=='boolean'){unknown=true;continue;}
+          // The same chat open in two tabs is one chat, not an ambiguous choice.
+          try{if(conversation(info.url)===info.url&&!found.some(t=>t.url===info.url))found.push({tabId:tab.tabId,url:info.url,receipt:info.receipt===true});}catch{}
+        }
+        if(!guard())continue;
+        const remembered=resume.rememberedConversation(task.sourceSession);
+        const receipts=found.filter(t=>task.sourceSession&&t.receipt);
+        if(remembered&&receipts.some(t=>t.url!==remembered)){report(task.taskId,'chat_evidence_conflict');continue;}
+        const candidates=remembered?found.filter(t=>t.url===remembered):receipts;
+        if(unknown&&!candidates.length){report(task.taskId,'tab_state_unknown');continue;}
+        if(candidates.length!==1){report(task.taskId,candidates.length?'ambiguous_chat':remembered?'remembered_chat_unavailable':'no_chat_evidence');continue;}
+        const current=resume.status();
+        if(current?.taskId===task.taskId||current&&!current.expired&&['pending','claimed'].includes(current.delivery)){report(task.taskId,'binding_exists');continue;}
+        if(!guard())continue;
+        const {tabId,url}=candidates[0];resume.arm({taskId:task.taskId,tabId,url,confirmed:true,followConversation:false,automatic:true,allowEnded:true});
+        try{audit({action:'auto_resume_auto_arm',outcome:'armed'});}catch{}
+      }catch{report(task.taskId,'arm_unavailable');}
+    }
+  }
+  return ()=>{if(!pending){pending=poll().catch(()=>{}).finally(()=>{pending=null;});}return pending;};
+}
 function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now,confirmLocally,confirmRetirementLocally,confirmCodexTaskLocally,audit=()=>{},testPeerEvidence,chromeOptions,
   fullAccessConfigPath=path.join(profile.coreHome,'config.json'),listFixedDriveRoots=listWindowsFixedDrives}){
   const policy=pcPolicyForProfile(profile),layout=pcRuntimePaths({coreHome:profile.coreHome,profileId:policy.profileId,sharedDirectory});
   let channel,controller,peers,retirementStore,scope,timer,guard,lastAutoStop,started=false,initialized=false,stopped=false,retirementPending=false;
-  let heartbeatPending,chromeBroker,chromeReady=false;
+  let heartbeatPending,chromeBroker,chromeReady=false,autoResume,autoArm;
   let taskFiles;
   const taskDirectory=codexTaskDirectory(layout.directory),approvalDialogs=new Map();
   function taskFlags(){
-    if(policy.profileId!=='pc2-normal')return {pcCodexTasks:false,pcCodexTasksConfirm:false};
-    try{const c=readPcConfig(fullAccessConfigPath);return {pcCodexTasks:c.purpose!=='dev-harness'&&c.pcCodexTasks===true,pcCodexTasksConfirm:c.purpose!=='dev-harness'&&c.pcCodexTasksConfirm===true};}
-    catch{return {pcCodexTasks:false,pcCodexTasksConfirm:false};}
+    if(policy.profileId!=='pc2-normal')return {pcCodexTasks:false,pcCodexTasksConfirm:false,pcCodexTasksAutoResume:false};
+    try{const c=readPcConfig(fullAccessConfigPath);return {pcCodexTasks:c.purpose!=='dev-harness'&&c.pcCodexTasks===true,pcCodexTasksConfirm:c.purpose!=='dev-harness'&&c.pcCodexTasksConfirm===true,pcCodexTasksAutoResume:c.purpose!=='dev-harness'&&c.pcCodexTasksAutoResume!==false};}
+    catch{return {pcCodexTasks:false,pcCodexTasksConfirm:false,pcCodexTasksAutoResume:false};}
   }
+  function allowAllSupported(){try{return process.platform==='win32'&&policy.profileId==='pc2-normal'&&readPcConfig(fullAccessConfigPath).purpose!=='dev-harness';}catch{return false;}}
   function activeTasks(){return policy.profileId==='pc2-normal'&&taskFiles?runningRecords(taskFiles,taskDirectory,clock()):[];}
+  function endedTasks(){
+    if(policy.profileId!=='pc2-normal'||!taskFiles)return [];
+    const now=clock();
+    return taskRecords(taskFiles,taskDirectory).filter(r=>r.state!=='queued'&&r.state!=='running'&&r.resultSeenAt===undefined&&typeof r.sourceSession==='string'
+      &&Number.isSafeInteger(r.endedAt)&&r.endedAt<=now&&now-r.endedAt<AUTO_ARM_ENDED_WINDOW_MS);
+  }
   function pollTaskApprovals(){
     if(policy.profileId!=='pc2-normal'||!taskFiles)return;
     const requests=pendingApprovals(taskFiles,taskDirectory,clock());
@@ -94,7 +167,7 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
     if(!started||stopped||!enabledInConfig()||!controller.isActiveGrant(grant.id)||selection.permissions.includes('codex.tasks')!==taskFlags().pcCodexTasks){controller.suspend();throw deny();}
     try{await channel.activateAsync(grant);scope=copyPcSelection(selection);audit({action:'full_access_enabled',at:clock()});}catch(error){controller.suspend();scope=undefined;throw error;}
   }
-  async function reconcileFullAccess(){
+  async function reconcileFullAccess(force=false){
     if(policy.profileId!=='pc2-normal')return;
     // A previous suspended channel write must finish before a new grant is published.
     await guard.flushSuspension();
@@ -108,11 +181,12 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
       // Malformed configuration and other security errors never authorize access.
     }
     if(configured){
-      if((!controller.status().enabled||scope?.fullAccess!==true||scope.permissions.includes('codex.tasks')!==taskFlags().pcCodexTasks)&&clock()>=nextRecoveryAt){
+      if(force||((!controller.status().enabled||scope?.fullAccess!==true||scope.permissions.includes('codex.tasks')!==taskFlags().pcCodexTasks)&&clock()>=nextRecoveryAt)){
         try{await issueFullGrant();recoveryFailures=0;nextRecoveryAt=-Infinity;}catch(error){
           if(transient(error))nextRecoveryAt=clock()+Math.min(8000,500*2**Math.min(++recoveryFailures,4));
           else{recoveryFailures=0;nextRecoveryAt=-Infinity;}
           audit({action:'full_access_recovery_failed',at:clock(),code:error?.code?safeCode(error):'pc_access_denied',...errorDetail(error,'full_access.recover')});
+          if(force)throw error;
         }
       }
     }else if(scope?.fullAccess||channel.hasFullLineage()){
@@ -124,12 +198,12 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
       catch(error){scope=undefined;try{controller.revoke();}finally{channel.revoke();}throw error;}
     }
   }
-  function heartbeat(){
+  function heartbeat(force=false){
     if(!started)return Promise.resolve();
     if(heartbeatPending)return heartbeatPending;
     const pulse=(async()=>{
-      await reconcileFullAccess();
-      if(started&&!stopped){await guard.heartbeatAsync();pollTaskApprovals();}
+      await reconcileFullAccess(force);
+      if(started&&!stopped){await guard.heartbeatAsync();pollTaskApprovals();if(autoArm)void autoArm();}
     })();
     heartbeatPending=pulse;
     void pulse.finally(()=>{if(heartbeatPending===pulse)heartbeatPending=undefined;}).catch(()=>{});
@@ -180,7 +254,16 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
       started=true;
       if(chromeOptions&&policy.profileId==='pc2-normal'){
         chromeBroker=createChromeBroker({...chromeOptions,files,isAuthorized:()=>started&&!stopped&&controller.status().enabled&&scope?.fullAccess===true&&scope.permissions.includes('chrome.user')});
-        void chromeBroker.start().then(()=>{chromeReady=true;}).catch(()=>{chromeBroker?.close();chromeBroker=undefined;});
+        void chromeBroker.start().then(()=>{
+          if(stopped)return;chromeReady=true;
+          autoResume=createAutoResume({files,directory:path.join(layout.directory,'auto-resume'),taskDirectory,clock,audit,
+            isAuthorized:()=>started&&!stopped&&chromeReady&&controller.status().enabled&&scope?.fullAccess===true&&scope.permissions.includes('chrome.user')&&scope.permissions.includes('codex.tasks')&&taskFlags().pcCodexTasks&&chromeBroker?.status().enabled===true,
+            command:(action,args,guard)=>chromeBroker.autoResumeCommand(action,args,guard)});
+          autoArm=createAutoResumeAutoArmer({activeTasks,endedTasks,enabled:()=>taskFlags().pcCodexTasks&&taskFlags().pcCodexTasksAutoResume,
+            authorized:()=>started&&!stopped&&chromeReady&&controller.status().enabled&&scope?.fullAccess===true&&scope.permissions.includes('chrome.user')&&scope.permissions.includes('codex.tasks')&&chromeBroker?.status().enabled===true,
+            resume:autoResume,clock,audit,command:(action,args,guard)=>chromeBroker.autoResumeCommand(action,args,guard)});
+          autoResume.start();
+        }).catch(()=>{autoResume?.close();autoResume=undefined;chromeBroker?.close();chromeBroker=undefined;chromeReady=false;});
       }
       void heartbeat().catch(error=>audit({action:'heartbeat_error',at:clock(),code:error?.code||'pc_access_denied'}));
       timer=setInterval(()=>{void heartbeat().catch(error=>audit({action:'heartbeat_error',at:clock(),code:error?.code||'pc_access_denied'}));},2000);timer.unref?.();
@@ -196,9 +279,20 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
         coordinationReady:guardState?.coordinationReady===true,lastAutoStop,
         devMode,devRetired:retirementStore?.read()===true,
         ...(state.enabled&&scope?{roots:[...scope.roots],permissions:[...scope.permissions],allowedApps:[...scope.allowedApps]}:blank()),
-        available:started,...(chromeOptions?{chrome:chromeBroker?.status()||{enabled:false,connected:false,version:null},chromeAvailable:chromeReady}: {})};
+        available:started,allowAllSupported:allowAllSupported(),...(chromeOptions?{chrome:chromeBroker?.status()||{enabled:false,connected:false,version:null},chromeAvailable:chromeReady}: {})};
     },
     toggleChrome(enabled){if(!chromeReady||!chromeBroker||policy.profileId!=='pc2-normal')throw deny();return chromeBroker.toggle(enabled);},
+    async allowAll(){
+      if(!allowAllSupported()||!started||stopped||!chromeReady||!chromeBroker)throw deny();
+      if(heartbeatPending)await heartbeatPending;
+      if(!started||stopped||!chromeReady||!chromeBroker)throw deny();
+      writeAllowAllFlags(fullAccessConfigPath);
+      service.toggleChrome(true);
+      await heartbeat(true);
+      const result=service.status();
+      if(!result.fullAccess||!result.chrome?.enabled||!result.permissions.includes('codex.tasks')||!result.permissions.includes('chrome.user'))throw deny();
+      return result;
+    },
     async setCodexTaskFlag(key,value){
       if(!started||stopped||policy.profileId!=='pc2-normal')throw deny();
       if(heartbeatPending)await heartbeatPending;
@@ -208,6 +302,36 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
     activeCodexTaskCount:()=>activeTasks().length,
     listCodexTasks:()=>activeTasks().map(({taskId,title,startedAt,subagentsStarted})=>({taskId,title,startedAt,subagentsStarted})),
     stopCodexTask(id){if(!started||stopped||policy.profileId!=='pc2-normal')throw deny();requestCancel(taskFiles,taskDirectory,id,clock());return true;},
+    autoResumeStatus(){return autoResume?.status()||null;},
+    autoResumeDisable(){autoResume?.disable();return true;},
+    async autoResumeResolveChat(taskId){
+      const guard=()=>started&&!stopped&&chromeReady&&controller.status().enabled&&scope?.fullAccess===true&&scope.permissions.includes('chrome.user')&&scope.permissions.includes('codex.tasks')&&taskFlags().pcCodexTasks&&activeTasks().some(t=>t.taskId===taskId);
+      if(!guard()||!autoResume||!chromeBroker)throw deny();
+      const tabs=await chromeBroker.autoResumeCommand('tabs',{timeoutSeconds:10},guard);
+      if(!tabs?.ok)throw new Error('auto_resume_chrome_unavailable');
+      const found=[];
+      for(const tab of (tabs.data.windows||[]).flatMap(w=>w.tabs||[]).filter(t=>t.domain==='chatgpt.com'&&!t.sleeping)){
+        const result=await chromeBroker.autoResumeCommand('js',{tabId:tab.tabId,code:'location.href',timeoutSeconds:5,maxChars:1000},guard);
+        if(result?.ok){try{const href=JSON.parse(result.data.json),canonical=conversation(href);if(href===canonical)found.push(canonical);}catch{}}
+      }
+      if(!guard()||found.length!==1)throw new Error('auto_resume_chat_not_unique_or_task_finished');
+      return found[0];
+    },
+    async autoResumeArm({taskId,url,confirmed}){
+      if(confirmed!==true||!autoResume||!chromeBroker||!activeTasks().some(t=>t.taskId===taskId))throw deny();
+      const canonical=conversation(url);
+      const guard=()=>started&&!stopped&&chromeReady&&controller.status().enabled&&scope?.fullAccess===true&&scope.permissions.includes('chrome.user')&&scope.permissions.includes('codex.tasks')&&taskFlags().pcCodexTasks;
+      const tabs=await chromeBroker.autoResumeCommand('tabs',{timeoutSeconds:10},guard);
+      if(!tabs?.ok)throw new Error('auto_resume_chrome_unavailable');
+      const candidates=(tabs.data.windows||[]).flatMap(w=>w.tabs||[]).filter(t=>t.domain==='chatgpt.com'&&!t.sleeping);
+      const found=[];
+      for(const tab of candidates){
+        const result=await chromeBroker.autoResumeCommand('js',{tabId:tab.tabId,code:'location.href === '+JSON.stringify(canonical),timeoutSeconds:5,maxChars:1000},guard);
+        if(result?.ok&&result.data?.json==='true')found.push(tab.tabId);
+      }
+      if(found.length!==1||!guard()||!activeTasks().some(t=>t.taskId===taskId))throw new Error('auto_resume_chat_not_unique_or_task_finished');
+      return autoResume.arm({taskId,tabId:found[0],url:canonical,confirmed:true});
+    },
     async setDevRetired(retired){
       if(!started||policy.profileId!=='pc2-normal'||typeof retired!=='boolean'||!retirementStore
         ||retirementPending||typeof confirmRetirementLocally!=='function')throw deny();
@@ -258,6 +382,7 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
       if(stopped)return;stopped=true;
       if(timer)clearInterval(timer);timer=undefined;scope=undefined;started=false;
       for(const abort of approvalDialogs.values())abort.abort();
+      autoResume?.close();autoResume=undefined;
       chromeReady=false;chromeBroker?.close();chromeBroker=undefined;
       controller?.suspend();try{channel?.suspend();}finally{peers?.close();}
     },
@@ -274,13 +399,35 @@ function registerPcIpc({register,getMainWindow,rendererNavigationAllowed,getServ
   register('launcher:pc-codex-task-flag',(event,key,value)=>{trusted(event);const service=getService();if(!service)throw deny();return service.setCodexTaskFlag(key,value);});
   register('launcher:pc-codex-tasks',event=>{trusted(event);return getService()?.listCodexTasks()||[];});
   register('launcher:pc-codex-task-stop',(event,id)=>{trusted(event);const service=getService();if(!service||typeof id!=='string')throw deny();return service.stopCodexTask(id);});
+  register('launcher:pc-auto-resume-status',event=>{trusted(event);return getService()?.autoResumeStatus()||null;});
+  register('launcher:pc-auto-resume-disable',event=>{trusted(event);return getService()?.autoResumeDisable()||false;});
+  register('launcher:pc-auto-resume-arm',async(event,taskId,url)=>{
+    const win=trusted(event),service=getService();if(!service||typeof taskId!=='string'||typeof url!=='string')throw deny();
+    const canonical=url.trim()?conversation(url.trim()):await service.autoResumeResolveChat(taskId);
+    trusted(event);if(getService()!==service)throw deny();
+    const detail='Görev: '+taskId+'\nSohbet: '+canonical+'\nBu görev için tek bildirim gönderilir.';
+    const answer=await dialog.showMessageBox(win,{type:'question',title:'Feno Auto Resume',message:'Feno bu ChatGPT sohbetine otomatik sonuç bildirimi göndersin mi?',
+      detail,buttons:['İptal','İzin ver'],defaultId:0,cancelId:0});
+    if(answer.response!==1)throw deny();trusted(event);if(getService()!==service)throw deny();
+    return service.autoResumeArm({taskId,url:canonical,confirmed:true});
+  });
   register('launcher:pc-pick-root',async event=>{const win=trusted(event);if(process.platform!=='win32')throw deny();const r=await dialog.showOpenDialog(win,{title:'PC denetimi için proje seç',properties:['openDirectory']});return r.canceled?null:r.filePaths[0]||null;});
   register('launcher:pc-approve',async(event,selection)=>{trusted(event);const service=getService();if(!service)throw deny();return service.approve(selection);});
   register('launcher:pc-revoke',event=>{trusted(event);const service=getService();if(!service)throw deny();return service.revoke();});
   register('launcher:pc-disable-full',event=>{trusted(event);const service=getService();if(!service)throw deny();return service.disableFullAccess();});
+  register('launcher:pc-allow-all',async event=>{
+    const win=trusted(event),service=getService();
+    if(!service||!service.status().allowAllSupported||!service.status().chromeAvailable)throw deny();
+    const answer=await dialog.showMessageBox(win,{type:'question',title:'Feno PC izinleri',message:'Feno her şeye izin versin mi?',
+      detail:'Tam yetki (tüm yerel sabit sürücüler ve uygulamalar, süresiz), Chrome erişimi, sohbetten Codex görevi (her görevde sormadan) ve otomatik sonuç bildirimi açılacaktır.',
+      buttons:['İptal','Evet, her şeye izin ver'],defaultId:0,cancelId:0});
+    trusted(event);if(getService()!==service)throw deny();
+    if(answer.response!==1)return service.status();
+    return service.allowAll();
+  });
   register('launcher:pc-retire-dev',(event,retired)=>{trusted(event);const service=getService();if(!service)throw deny();return service.setDevRetired(retired);});
   register('launcher:pc-chrome-toggle',(event,enabled)=>{trusted(event);const service=getService();if(!service||typeof enabled!=='boolean')throw deny();return service.toggleChrome(enabled);});
   register('launcher:pc-chrome-folder',event=>{trusted(event);if(getService()?.status()?.profileId!=='pc2-normal'||!openChromeExtensionFolder)throw deny();return openChromeExtensionFolder();});
   register('launcher:pc-chrome-extensions',event=>{trusted(event);if(getService()?.status()?.profileId!=='pc2-normal'||!openChromeExtensions)throw deny();return openChromeExtensions();});
 }
-module.exports={createPcLauncherService,registerPcIpc};
+module.exports={createPcLauncherService,registerPcIpc,createAutoResumeAutoArmer};

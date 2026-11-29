@@ -26,6 +26,7 @@ function native() {
   return {k:library.symbols,ptr};
 }
 let api:ReturnType<typeof native>|undefined;
+const EXIT_OBSERVATION_GRACE_MS=5000;
 const wide=(s:string)=>Buffer.from(s+'\0','utf16le');
 const invalid=0xffffffffffffffffn;
 type Handle=number|bigint;
@@ -112,27 +113,39 @@ export function spawnContainedWindowsProcess(spec:PcCommandSpec,cwd:string,
   const terminate=(code=1)=>{if(!closed)checked(k.TerminateJobObject(job,code>>>0),'TerminateJobObject');};
   const exited=new Promise<{exitCode:number}>((resolve,reject)=>{
     const available=Buffer.alloc(4),count=Buffer.alloc(4),chunk=Buffer.alloc(65536),accounting=Buffer.alloc(48),code=Buffer.alloc(4);
+    // A failed pipe read never proves or disproves exit: the job object below is the authority.
+    // Bun FFI does not preserve the Win32 last-error value between calls, so an EOF at child
+    // exit (ERROR_BROKEN_PIPE) could read as an arbitrary code. Treating that as a containment
+    // failure left finished tasks and terminal jobs locked until the bridge restarted (28.11).
+    // Skip the read for this tick; the next tick retries, and exit stays gated on ActiveProcesses.
     function drain(handle:Handle,receive:(bytes:Buffer)=>void){
       for(let i=0;i<16;i++){
-        if(!k.PeekNamedPipe(handle,null,0,null,available,null)){
-          if([109,232].includes(k.GetLastError()))return;checked(false,'PeekNamedPipe');
-        }
+        if(!k.PeekNamedPipe(handle,null,0,null,available,null))return;
         const n=Math.min(chunk.length,available.readUInt32LE());if(!n)return;
-        checked(k.ReadFile(handle,chunk,n,count,null),'ReadFile');const got=count.readUInt32LE();if(!got)return;
+        if(!k.ReadFile(handle,chunk,n,count,null))return;const got=count.readUInt32LE();if(!got)return;
         receive(Buffer.from(chunk.subarray(0,got)));
       }
     }
+    // Tolerate brief failures of the job/process queries; only a persistent failure is unknown completion.
+    let failingSince:number|undefined;
     const tick=()=>{
       try {
         drain(outputRead,stdout);drain(errorRead,stderr);
         checked(k.QueryInformationJobObject(job,1,accounting,48,null),'QueryInformationJobObject');
         // Four LARGE_INTEGERs + two DWORDs precede ActiveProcesses (offset 40).
-        if(accounting.readUInt32LE(40)!==0)return;
+        if(accounting.readUInt32LE(40)!==0){failingSince=undefined;return;}
         drain(outputRead,stdout);drain(errorRead,stderr);
-        checked(k.GetExitCodeProcess(processHandle,code),'GetExitCodeProcess');
+        if(!k.GetExitCodeProcess(processHandle,code)){
+          // The empty job already proves exit; only the code is unknown. Retry briefly, then report failure.
+          const now=performance.now();failingSince??=now;
+          if(now-failingSince<EXIT_OBSERVATION_GRACE_MS)return;
+          code.writeUInt32LE(1);
+        }
         closed=true;clearInterval(timer);close(outputRead);close(errorRead);close(processHandle);close(job);
         resolve({exitCode:code.readUInt32LE()});
       } catch(error) {
+        const now=performance.now();failingSince??=now;
+        if(now-failingSince<EXIT_OBSERVATION_GRACE_MS)return;
         clearInterval(timer);
         // Unknown completion cannot release a host lease. Keep the job handle until owner exit.
         try{terminate();}catch{/* retain containment and report the original observation failure */}

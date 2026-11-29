@@ -41,6 +41,17 @@ test('native port protocol enforces authorization, session ownership, cancellati
     const next=post('/command',{action:'tabs',args:{}});
     for(let i=0;i<20;i++){command=await poll();if(command.type==='command')break;await new Promise(r=>setTimeout(r,10));}
     await post('/result',{session,id:command.id,ok:true,data:{windows:[]}});assert.equal((await next).ok,true);
+    let backgroundAuthorized=true;
+    const background=b.autoResumeCommand('tabs',{},()=>backgroundAuthorized);
+    const backgroundCommand=await poll();assert.equal(backgroundCommand.lane,'auto-resume');
+    const ordinary=post('/command',{action:'read',args:{tabId:7}});
+    for(let i=0;i<20;i++){command=await poll();if(command.type==='command')break;await new Promise(r=>setTimeout(r,10));}
+    assert.equal(command.lane,'user');
+    backgroundAuthorized=false;
+    assert.equal((await post('/heartbeat',{session,id:backgroundCommand.id})).type,'cancel');
+    assert.equal((await background).code,'pc_access_denied');
+    assert.equal((await post('/heartbeat',{session,id:command.id})).type,'continue');
+    await post('/result',{session,id:command.id,ok:true,data:{nodes:[]}});assert.equal((await ordinary).ok,true);
     authorized=false;assert.equal((await post('/command',{action:'tabs',args:{}})).code,'pc_access_denied');
     authorized=true;const canceled=post('/command',{action:'tabs',args:{}});
     for(let i=0;i<20;i++){command=await poll();if(command.type==='command')break;await new Promise(r=>setTimeout(r,10));}
@@ -74,7 +85,19 @@ test('compiled native executable handles framed messages and creates a restricte
     host=cp.spawn(exe,['chrome-extension://'+extensionId+'/'],{windowsHide:true,env:{...process.env,FENO_CHROME_TEST_DESCRIPTOR:descriptor},stdio:['pipe','pipe','pipe']});
     const send=m=>{const body=Buffer.from(JSON.stringify(m)),len=Buffer.alloc(4);len.writeUInt32LE(body.length);host.stdin.write(Buffer.concat([len,body]));};
     let chunks=Buffer.alloc(0),canceledId;
-    host.stdout.on('data',part=>{chunks=Buffer.concat([chunks,part]);while(chunks.length>=4&&chunks.length>=4+chunks.readUInt32LE(0)){const len=chunks.readUInt32LE(0),msg=JSON.parse(chunks.subarray(4,4+len));chunks=chunks.subarray(4+len);if(msg.type==='cancel'){canceledId=msg.id;send({type:'result',id:msg.id,ok:false,code:'pc_chrome_timeout'});}else if(msg.type==='command'&&msg.args.timeoutSeconds!==1)send({type:'result',id:msg.id,ok:true,data:{domain:'fixture.example',response:'framed'}});}});
+    let seeBackground;
+    const backgroundStarted=new Promise(resolve=>{seeBackground=resolve;});
+    const answer=msg=>send({type:'result',id:msg.id,ok:true,data:{domain:'fixture.example',response:'framed'}});
+    host.stdout.on('data',part=>{
+      chunks=Buffer.concat([chunks,part]);
+      while(chunks.length>=4&&chunks.length>=4+chunks.readUInt32LE(0)){
+        const len=chunks.readUInt32LE(0),msg=JSON.parse(chunks.subarray(4,4+len));chunks=chunks.subarray(4+len);
+        if(msg.type==='cancel'){
+          canceledId=msg.id;send({type:'result',id:msg.id,ok:false,code:'pc_chrome_timeout'});
+        }else if(msg.type==='command'&&msg.action==='js')seeBackground(msg);
+        else if(msg.type==='command'&&msg.args.timeoutSeconds!==1)answer(msg);
+      }
+    });
     send({type:'hello',version:'5.1.19'});
     for(let i=0;!broker.status().connected&&i<100;i++)await new Promise(r=>setTimeout(r,50));
     assert.equal(broker.status().connected,true);
@@ -83,5 +106,12 @@ test('compiled native executable handles framed messages and creates a restricte
     const result=await fetch('http://127.0.0.1:'+port+'/command',{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({action:'tabs',args:{timeoutSeconds:5}})}).then(r=>r.json());
     assert.deepEqual(result,{ok:true,data:{domain:'fixture.example',response:'framed'}});
     assert.ok(canceledId);assert.equal(host.exitCode,null);assert.equal(broker.status().connected,true);
+    const background=broker.autoResumeCommand('js',{tabId:41,code:'fixture',timeoutSeconds:5},()=>true);
+    const backgroundFrame=await backgroundStarted;
+    const foreground=await fetch('http://127.0.0.1:'+port+'/command',{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({action:'read',args:{tabId:42,timeoutSeconds:3}})}).then(r=>r.json());
+    assert.equal(foreground.ok,true,'foreground should finish while Auto Resume is pending');
+    assert.equal(backgroundFrame.lane,'auto-resume');
+    answer(backgroundFrame);
+    assert.equal((await background).ok,true);
   }finally{if(host){host.stdin.end();await new Promise(resolve=>{if(host.exitCode!==null)resolve();else{host.once('exit',resolve);setTimeout(()=>host.kill(),1500).unref();}});}broker.close();}
 });

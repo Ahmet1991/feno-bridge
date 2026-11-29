@@ -23,6 +23,7 @@ function load(){
     SetEndOfFile:{args:['u64'],returns:'bool'},FlushFileBuffers:{args:['u64'],returns:'bool'},
     SetFileInformationByHandle:{args:['u64','u32','ptr','u32'],returns:'bool'},
     CreateMutexW:{args:['ptr','bool','ptr'],returns:'u64'},WaitForSingleObject:{args:['u64','u32'],returns:'u32'},ReleaseMutex:{args:['u64'],returns:'bool'},
+    GetVolumeInformationByHandleW:{args:['u64','ptr','u32','ptr','ptr','ptr','ptr','u32'],returns:'bool'},
   }).symbols;
   const a=dlopen(path.win32.join(system,'advapi32.dll'),{
     ConvertStringSecurityDescriptorToSecurityDescriptorW:{args:['ptr','u32','ptr','ptr'],returns:'bool'},
@@ -60,12 +61,27 @@ function child(parent:Handle,name:string,access:number,share:number,create:boole
   const h=out.readBigUInt64LE();if(!h||h===0xffffffffffffffffn)throw deny();
   if(create&&status.readBigUInt64LE(8)!==2n){native().k.CloseHandle(h);throw deny();}return h;
 }
+const FILE_SUPPORTS_HARD_LINKS=0x00400000;
+function volumeSupportsHardLinks(h:Handle):boolean{
+  const flags=Buffer.alloc(4);
+  checked(native().k.GetVolumeInformationByHandleW(h,null,0,null,null,flags,null,0));
+  return (flags.readUInt32LE()&FILE_SUPPORTS_HARD_LINKS)!==0;
+}
+/**
+ * A file may be opened only when no other name can reach its data. 28.11: Google Drive for
+ * desktop mounts G: as a FAT32 volume without hard links and reports 0 links for every file, so
+ * every pc_read_file and write there failed as pc_access_denied while listing still worked.
+ * A volume that cannot hold hard links may report 0; a volume that can must report exactly 1.
+ */
+export function singleLinkFile(links:number,supportsHardLinks:()=>boolean):boolean{
+  return links===1||(links===0&&!supportsHardLinks());
+}
 function info(h:Handle,directory:boolean):string{
   const {k}=native(),attributes=Buffer.alloc(8),standard=Buffer.alloc(24),id=Buffer.alloc(24);
   checked(k.GetFileInformationByHandleEx(h,9,attributes,8));
   if((attributes.readUInt32LE()&0x400)||!!(attributes.readUInt32LE()&0x10)!==directory)throw deny();
   checked(k.GetFileInformationByHandleEx(h,1,standard,24));
-  if(standard[20]||(!directory&&standard.readUInt32LE(16)!==1))throw deny();
+  if(standard[20]||(!directory&&!singleLinkFile(standard.readUInt32LE(16),()=>volumeSupportsHardLinks(h))))throw deny();
   checked(k.GetFileInformationByHandleEx(h,18,id,24));return id.toString('hex');
 }
 function finalPath(h:Handle):string{

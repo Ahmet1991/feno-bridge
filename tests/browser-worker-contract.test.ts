@@ -11,7 +11,8 @@ import { isHeavyChatGptStage, xpathStringLiteral, recoverUnsentChatGptPrompt, is
 import { chatGptTurnIdentitySelector } from "../src/adapters/chatgpt-web/browser-worker";
 import { chatGptSubmittedUserTurnRekeyed, chatGptTurnExchangeKey, chatGptTurnIdentityShape } from "../src/adapters/chatgpt-web/browser-worker";
 import { chatGptPromptPrefixLadder } from "../src/adapters/chatgpt-web/browser-worker";
-import { ChatGptTurnProgressWatchdog, ChatGptBrowserStageTimeoutError } from "../src/adapters/chatgpt-web/browser-worker";
+import { ChatGptTurnProgressWatchdog, ChatGptBrowserStageTimeoutError, ChatGptConnectorSelectionUnconfirmedError } from "../src/adapters/chatgpt-web/browser-worker";
+import { CHATGPT_BROWSER_OBSERVATION_PROBE_FLOOR_MS, chatGptObservationProbeBudgetMs } from "../src/adapters/chatgpt-web/browser-worker";
 import { chatGptStoppedThinkingError } from "../src/adapters/chatgpt-web/adapter-error";
 import { CHATGPT_STOPPED_THINKING_LABELS } from "../src/adapters/chatgpt-web/ui-labels";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
@@ -2043,6 +2044,8 @@ test("saved-chat pre-send recovery only retries transient preparation failures",
   expect(CHATGPT_CONNECTOR_MENTION_TIMEOUT_MS).toBe(25_000);
   expect(CHATGPT_COMPOSER_RECOVERY_TIMEOUT_MS).toBe(20_000);
   expect(isRecoverableChatGptPromptPreparationError(timeout)).toBe(true);
+  expect(isRecoverableChatGptPromptPreparationError(new ChatGptConnectorSelectionUnconfirmedError("Codex Native2"))).toBe(true);
+  expect(isRecoverableChatGptPromptPreparationError(new Error('ChatGPT composer did not select "Codex Native2" connector'))).toBe(false);
   expect(isRecoverableChatGptPromptPreparationError(new ChatGptBrowserStageTimeoutError("prompt_attachment"))).toBe(true);
   expect(isRecoverableChatGptPromptPreparationError(new ChatGptBrowserStageTimeoutError("send"))).toBe(false);
   expect(isRecoverableChatGptPromptPreparationError(new ChatGptBrowserStageTimeoutError("file_attachment"))).toBe(false);
@@ -2290,6 +2293,7 @@ test.each(["timeout", "abort"])("pending connector identity fails closed on %s",
   let activated = false;
   let cleanups = 0;
   let activations = 0;
+  const attemptBudget: { triggerAttempts: number; activationPreference?: string } = { triggerAttempts: 0 };
   const controller = new AbortController();
   const appResult = {
     waitFor: async () => {},
@@ -2313,11 +2317,42 @@ test.each(["timeout", "abort"])("pending connector identity fails closed on %s",
     getByText: () => ({}), locator: () => ({ filter: () => appResult }),
   }, async (checkpoint: string) => {
     if (reason === "abort" && checkpoint === "connector-selection-pending") controller.abort();
-  }, false, undefined, controller.signal);
+  }, false, attemptBudget, controller.signal);
   await expect(pending).rejects.toThrow(reason === "abort" ? "aborted" : 'did not select "Codex Native2"');
   expect(cleanups).toBe(1);
   expect(activations).toBe(1);
+  expect(attemptBudget.activationPreference).toBe(reason === "timeout" ? "pointer" : undefined);
 }, 15_000);
+
+test("pre-send retry can activate an exact highlighted visible row by pointer instead of repeating Enter", async () => {
+  let clicks = 0;
+  let enters = 0;
+  let selected = false;
+  const row = {
+    waitFor: async () => {}, count: async () => 1,
+    getAttribute: async (name: string) => name === "data-highlighted" ? "" : null,
+    boundingBox: async () => ({ x: 30, y: 40, width: 100, height: 20 }),
+    click: async () => { clicks += 1; selected = true; },
+  };
+  const composer = {
+    fill: async () => {}, focus: async () => {}, pressSequentially: async () => {},
+    press: async (key: string) => { if (key === "Enter") enters += 1; },
+  };
+  const selectConnector = (ChatGptBrowserWorker.prototype as any).selectConnector;
+  await expect(selectConnector.call({
+    config: { appName: "Codex Native2" }, activeComposer: async () => composer,
+    connectorIsSelected: async () => selected,
+    connectorMentionRowTitles: async () => ["Codex Native2"],
+    selectedConnectorControl: () => ({ waitFor: async () => { expect(selected).toBeTrue(); } }),
+    clearChatGptComposerState: async () => { throw new Error("unexpected cleanup"); },
+  }, {
+    getByRole: personalizedTemporaryChatRole, getByText: () => ({}),
+    viewportSize: () => ({ width: 800, height: 600 }),
+    locator: () => ({ filter: (options: { visible?: boolean }) => options.visible ? { count: async () => 1 } : row }),
+  }, undefined, false, { triggerAttempts: 0, activationPreference: "pointer" })).resolves.toBe(composer);
+  expect(clicks).toBe(1);
+  expect(enters).toBe(0);
+});
 
 test("connector selection moves highlight to the exact hidden-viewport row before Enter", async () => {
   const keys: string[] = [];
@@ -2580,6 +2615,84 @@ test("connector selection reports its own expired deadline instead of starting a
   } finally {
     Date.now = realNow;
   }
+});
+
+function otherConnectorSelectionHarness(startingAttempts: number) {
+  const realNow = Date.now;
+  let clockAdvance = 0;
+  let pill: string | undefined;
+  const state = { enters: 0, cleanups: 0, checkpoints: [] as string[] };
+  const attemptBudget: { triggerAttempts: number; activationPreference?: string } = { triggerAttempts: startingAttempts };
+  const composer = {
+    fill: async () => {}, focus: async () => {}, pressSequentially: async () => {},
+    // 28.11: the first Enter lands on the menu's first row; the retry lands on the proven one.
+    press: async (key: string) => {
+      if (key !== "Enter") return;
+      state.enters += 1;
+      pill = state.enters === 1 ? "Codex Zero Risk" : "Codex Native2";
+    },
+  };
+  const appResult = {
+    waitFor: async () => {}, count: async () => 1,
+    getAttribute: async (name: string) => name === "aria-current" ? "true" : null,
+  };
+  const run = async () => {
+    Date.now = () => realNow() + clockAdvance;
+    try {
+      return await (ChatGptBrowserWorker.prototype as any).selectConnector.call({
+        config: { appName: "Codex Native2" },
+        activeComposer: async () => composer,
+        connectorIsSelected: async () => pill === "Codex Native2",
+        otherSelectedConnector: async () => pill === "Codex Native2" ? undefined : pill,
+        connectorMentionRowTitles: async () => ["Codex Native2"],
+        selectedConnectorControl: () => ({ waitFor: async () => {} }),
+        clearChatGptComposerState: async () => { state.cleanups += 1; pill = undefined; },
+      }, {
+        getByRole: personalizedTemporaryChatRole, getByText: () => ({}),
+        locator: () => ({ filter: () => appResult }),
+      }, async (checkpoint: string) => {
+        state.checkpoints.push(checkpoint);
+        if (checkpoint === "connector-selection-pending") clockAdvance += 2_001;
+      }, false, attemptBudget);
+    } finally {
+      Date.now = realNow;
+    }
+  };
+  return { state, attemptBudget, composer, run };
+}
+
+test("another connector's pill starts the selection over instead of waiting out the deadline (28.11)", async () => {
+  const harness = otherConnectorSelectionHarness(0);
+  await expect(harness.run()).resolves.toBe(harness.composer);
+  expect(harness.state.enters).toBe(2);
+  expect(harness.state.cleanups).toBe(1);
+  expect(harness.state.checkpoints).toContain("connector-selection-other");
+  expect(harness.attemptBudget.triggerAttempts).toBe(2);
+  expect(harness.attemptBudget.activationPreference).toBe("pointer");
+});
+
+test("another connector's pill still fails closed once the trigger attempts are spent", async () => {
+  const harness = otherConnectorSelectionHarness(MAX_CHATGPT_CONNECTOR_TRIGGER_ATTEMPTS - 1);
+  await expect(harness.run()).rejects.toThrow('did not select "Codex Native2" connector');
+  expect(harness.state.enters).toBe(1);
+  expect(harness.state.checkpoints).not.toContain("connector-selection-other");
+  // Only the failure's own composer cleanup ran.
+  expect(harness.state.cleanups).toBe(1);
+});
+
+test("a DOM probe near its caller's deadline still gets the probe floor (28.11)", async () => {
+  expect(chatGptObservationProbeBudgetMs(1_000, 999)).toBe(CHATGPT_BROWSER_OBSERVATION_PROBE_FLOOR_MS);
+  expect(chatGptObservationProbeBudgetMs(1_000, 2_000)).toBe(CHATGPT_BROWSER_OBSERVATION_PROBE_FLOOR_MS);
+  expect(chatGptObservationProbeBudgetMs(9_000, 1_000)).toBe(8_000);
+  expect(chatGptObservationProbeBudgetMs(60_000, 0)).toBe(CHATGPT_BROWSER_OBSERVATION_PROBE_TIMEOUT_MS);
+  // A slow page answering after the caller's 1 ms deadline still yields its composer.
+  const first = { first: true };
+  const composers = {
+    count: () => new Promise<number>(resolve => setTimeout(() => resolve(1), 100)),
+    first: () => first,
+  };
+  const activeComposer = (ChatGptBrowserWorker.prototype as any).activeComposer;
+  await expect(activeComposer.call({}, { locator: () => ({ filter: () => composers }) }, 1)).resolves.toBe(first);
 });
 
 test("connector selection follows aria-current in the list-navigation mention menu", async () => {

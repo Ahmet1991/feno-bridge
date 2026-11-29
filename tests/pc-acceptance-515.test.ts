@@ -45,7 +45,7 @@ test('T25/26/28/29/34: terminal, desktop and ADB use independent lock namespaces
 win('T39: launch browser URL with isolated approved test profile',async()=>{
   const root=realpathSync.native(mkdtempSync(join(tmpdir(),'pc-profile-515-')));
   const profile=join(root,'browser');const auth=full(root);const calls:string[][]=[];
-  const launch=createPcApplicationLauncher({authorizer:auth,resolve:()=> 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',spawnApp:(_exe,args)=>{calls.push(args);}});
+  const launch=createPcApplicationLauncher({windowHelper:null,authorizer:auth,resolve:()=> 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',spawnApp:(_exe,args)=>{calls.push(args);}});
   expect(await launch.launchPcApp('chrome.exe','https://example.com/',undefined,profile)).toMatchObject({launched:true});
   expect(calls[0]).toEqual(['--user-data-dir='+profile,'--new-window','https://example.com/']);
   await expect(launch.launchPcApp('notepad.exe',undefined,undefined,profile)).rejects.toThrow('pc_invalid_argument');
@@ -86,7 +86,7 @@ test('T25: only single GUI launches request safe breakaway from contained termin
 win('T39: full-access Notepad filePath is accepted by launcher runtime',async()=>{
   const root=canonicalTemp('pc-acceptance-notepad-');
   const file=join(root,'note.txt');writeFileSync(file,'data');const calls:string[][]=[];
-  const launch=createPcApplicationLauncher({authorizer:full(root),resolve:()=> 'C:\\Windows\\System32\\notepad.exe',spawnApp:(_exe,args)=>{calls.push(args);}});
+  const launch=createPcApplicationLauncher({windowHelper:null,authorizer:full(root),resolve:()=> 'C:\\Windows\\System32\\notepad.exe',spawnApp:(_exe,args)=>{calls.push(args);}});
   expect(await launch.launchPcApp('notepad.exe',undefined,file)).toMatchObject({launched:true});
   expect(calls[0]).toEqual([file]);
 });

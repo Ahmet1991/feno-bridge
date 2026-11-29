@@ -107,6 +107,22 @@ test('broad ACL, excessive reads and foreign owner policy fail closed without re
   assert.equal(fs.existsSync(other),false);
 });
 
+test('protected batch reads preserve file order and reject individual insecure or oversized entries', windows, () => {
+  const api=require('../electron/private-acl.cjs').createPrivateFileAccess(sid,runtime);
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'feno-acl-batch-'));
+  const dir=path.join(root,'private');
+  const valid=path.join(dir,'valid'),broad=path.join(dir,'broad'),large=path.join(dir,'large');
+  try{
+    api.ensurePrivateDirectory(dir);
+    api.writePrivateAtomic(valid,'hello');
+    api.writePrivateAtomic(broad,'public');
+    api.writePrivateAtomic(large,'x'.repeat(200));
+    fixture('widen',broad);
+    assert.deepEqual(api.readPrivateFiles([valid,broad,large,path.join(dir,'missing'),...Array(64).fill(valid)],64),
+      [Buffer.from('hello'),null,null,null,...Array(64).fill(Buffer.from('hello'))]);
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
 test('junction targets cannot redirect a private write or read', windows, () => {
   const api=storage();
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'feno-acl-junction-'));

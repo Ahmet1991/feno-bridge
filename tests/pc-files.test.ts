@@ -165,6 +165,17 @@ windowsTest('junction and hardlink aliases cannot cross or disguise approved bou
   await expect(files.createPcDirectory(join(root,'inside-alias','new'),auth)).rejects.toThrow('pc_access_denied');
   expect((await files.listPcFiles(root,'',auth)).entries).toEqual([]);expect(readFileSync(join(outside,'value.txt'),'utf8')).toBe('outside\n');
 });
+windowsTest('a volume without hard links may report 0 links; one that has them must report exactly 1 (28.11)',async()=>{
+  // Google Drive for desktop mounts G: as FAT32 and reports 0 links for every file, so every
+  // read and write there was denied while listing worked.
+  const {singleLinkFile}=await import('../src/pc-control/project-file-native');
+  expect(singleLinkFile(1,()=>true)).toBe(true);
+  expect(singleLinkFile(0,()=>false)).toBe(true);
+  expect(singleLinkFile(0,()=>true)).toBe(false);
+  expect(singleLinkFile(2,()=>true)).toBe(false);
+  expect(singleLinkFile(2,()=>false)).toBe(false);
+  let asked=false;expect(singleLinkFile(1,()=>{asked=true;return true;})).toBe(true);expect(asked).toBe(false);
+});
 windowsTest('concurrent stale patches publish one complete winner',async()=>{
   const files=implementation(),{root,auth}=fixture(),file=join(root,'race.txt');writeFileSync(file,'one\n');
   const results=await Promise.allSettled(['two','three'].map(word=>files.applyPcPatch(file,sha('one\n'),`@@ -1 +1 @@\n-one\n+${word}\n`,auth)));

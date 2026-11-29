@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{randomUUID}=require('node:crypto');
-const {codexTaskDirectory,runningRecords,requestCancel,pendingApprovals,respond}=require('../electron/pc-codex-task-files.cjs');
+const {codexTaskDirectory,readRecord,runningRecords,requestCancel,pendingApprovals,respond}=require('../electron/pc-codex-task-files.cjs');
 const {RuntimeSupervisor}=require('../electron/runtime-supervisor.cjs');
 test('activity accepts fresh live running task, excludes stale, dead, reused PID and terminal records',()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'pc-codex-activity-')),directory=codexTaskDirectory(root),now=Date.now();
@@ -26,4 +26,48 @@ test('supervisor does not drain proxy while a chat Codex task is active',async()
   await assert.rejects(RuntimeSupervisor.prototype.acquireDrain.call(receiver,{},1),/active chat Codex tasks/);
   assert.deepEqual(calls,[]);count=0;
   assert.equal(await RuntimeSupervisor.prototype.acquireDrain.call(receiver,{},100),true);assert.deepEqual(calls,['drain']);
+});
+
+test('task records accept legacy state and validate optional resume metadata',()=>{
+  const id=randomUUID(),sessionId=randomUUID();
+  const record={taskId:id,title:'fixture',state:'running',pid:123,startedAt:1,updatedAt:2,endedAt:null,subagentsStarted:0};
+  const read=(value)=>readRecord({readPrivateFile:()=>Buffer.from(JSON.stringify(value))},'fixture',id);
+  assert.deepEqual(read(record),record);
+  assert.deepEqual(read({...record,sessionId,attempts:2}),{...record,sessionId,attempts:2});
+  assert.deepEqual(read({...record,resultSeenAt:3}),{...record,resultSeenAt:3});
+  assert.deepEqual(read({...record,timeoutMinutes:240}),{...record,timeoutMinutes:240});
+  for(const invalid of [{timeoutMinutes:0},{timeoutMinutes:241},{timeoutMinutes:'60'},{timeoutMinutes:1.5},{resultSeenAt:-1},{resultSeenAt:'3'},{resultSeenAt:1.5},{sessionId:42},{sessionId:'missing'},{attempts:-1},{attempts:0.5},{attempts:'1'}]){
+    assert.throws(()=>read({...record,...invalid}),/Invalid Codex task record/);
+  }
+});
+
+test('activity reads task history in one protected batch and approvals only read candidates',()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'pc-codex-batch-'));
+  const directory=codexTaskDirectory(root),now=Date.now(),reads=[],batches=[];
+  const files={assertPrivatePath(){},inspectProcess:()=>({state:'alive',startTime:'live'}),
+    readPrivateFile(target){reads.push(target);return fs.readFileSync(target);},
+    readPrivateFiles(targets){
+      batches.push(targets);
+      return targets.map(target=>fs.existsSync(target)?fs.readFileSync(target):null);
+    }};
+  function add(state){
+    const taskId=randomUUID(),folder=path.join(directory,taskId);
+    fs.mkdirSync(folder,{recursive:true});
+    if(state)fs.writeFileSync(path.join(folder,'state.json'),JSON.stringify({taskId,title:'fixture',state,
+      pid:state==='queued'?null:2,pidStartedAt:'live',startedAt:now-1000,updatedAt:now,endedAt:null,subagentsStarted:0}));
+    return taskId;
+  }
+  try{
+    for(let i=0;i<30;i++)add('completed');
+    const live=add('running');add();
+    const pending=add('queued');
+    const request={taskId:pending,title:'fixture',projectRoot:root,maxSubagents:3,timeoutMinutes:30,promptPreview:'test',expiresAt:now+60000};
+    const requestPath=path.join(directory,pending,'approval.request');
+    fs.writeFileSync(requestPath,JSON.stringify(request));
+    assert.deepEqual(runningRecords(files,directory,now).map(r=>r.taskId),[live]);
+    assert.deepEqual(reads,[]);
+    assert.deepEqual(batches.map(batch=>batch.length),[33]);
+    assert.deepEqual(pendingApprovals(files,directory,now),[request]);
+    assert.deepEqual(reads,[path.join(directory,pending,'state.json'),requestPath]);
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });

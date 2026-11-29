@@ -15,7 +15,13 @@ internal static class ChromeNativeHost {
     static readonly BlockingCollection<string> Inbox = new BlockingCollection<string>(8);
     static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     const int MaxInput = 32 * 1024 * 1024;
+    const int MaxInFlight = 2;
     static volatile bool Closed;
+    sealed class PendingCommand {
+        internal string Lane;
+        internal DateTime Deadline;
+        internal DateTime HeartbeatAt;
+    }
     static byte[] ReadExact(int length) {
         byte[] buffer = new byte[length]; int at=0;
         while(at<length) { int n=Input.Read(buffer,at,length-at); if(n==0) throw new EndOfStreamException(); at+=n; }
@@ -83,31 +89,47 @@ internal static class ChromeNativeHost {
             if(!Inbox.TryTake(out raw,10000))return 1;
             var hello=Parse(raw);string version=Field(hello,"version");
             if(Field(hello,"type")!="hello"||version==null||!System.Text.RegularExpressions.Regex.IsMatch(version,"^\\d+\\.\\d+\\.\\d+$"))return 1;
+            var pending=new Dictionary<string,PendingCommand>();
+            var pollAt=DateTime.MinValue;
             while(!Closed){
-                Dictionary<string,object> command;
-                try{command=Request("/poll",new{session,version});}catch{Thread.Sleep(2000);continue;}
-                string type=Field(command,"type");
-                if(type=="reload"){Send(command);return 0;}
-                if(type!="command"){Thread.Sleep(300);continue;}
-                string id=Field(command,"id");if(id==null)continue;
-                Send(command);
-                var deadline=DateTime.UtcNow.AddSeconds(65);
-                while(!Closed){
-                    if(Inbox.TryTake(out raw,250)){
-                        var result=Parse(raw);
-                        // A canceled operation may report late; never deliver it to a new request.
-                        if(Field(result,"type")!="result"||Field(result,"id")!=id)continue;
+                if(Inbox.TryTake(out raw,50)){
+                    var result=Parse(raw);
+                    string resultId=Field(result,"id");
+                    // A canceled operation may report late; never deliver it to a new request.
+                    if(Field(result,"type")=="result"&&resultId!=null&&pending.Remove(resultId)){
                         result["session"]=session;
                         try{Request("/result",result);}catch{}
-                        break;
                     }
+                }
+                foreach(var entry in new List<KeyValuePair<string,PendingCommand>>(pending)){
+                    var now=DateTime.UtcNow;
+                    if(now<entry.Value.HeartbeatAt)continue;
+                    string id=entry.Key;
+                    bool keep=false;
                     try{
                         var heartbeat=Request("/heartbeat",new{session,id});
-                        if(Field(heartbeat,"type")=="continue"&&DateTime.UtcNow<deadline)continue;
+                        keep=Field(heartbeat,"type")=="continue"&&DateTime.UtcNow<entry.Value.Deadline;
                     }catch{}
-                    Send(new{type="cancel",id});
-                    break;
+                    if(keep){entry.Value.HeartbeatAt=DateTime.UtcNow.AddMilliseconds(250);continue;}
+                    pending.Remove(id);Send(new{type="cancel",id});
                 }
+                if(pending.Count>=MaxInFlight||DateTime.UtcNow<pollAt)continue;
+                Dictionary<string,object> command;
+                bool userBusy=false,autoResumeBusy=false;
+                foreach(var operation in pending.Values){
+                    if(operation.Lane=="auto-resume")autoResumeBusy=true;else userBusy=true;
+                }
+                try{command=Request("/poll",new{session,version,userBusy,autoResumeBusy});}
+                catch{pollAt=DateTime.UtcNow.AddSeconds(2);continue;}
+                string type=Field(command,"type");
+                if(type=="reload"){Send(command);return 0;}
+                string commandId=Field(command,"id");
+                if(type!="command"||commandId==null||pending.ContainsKey(commandId)){
+                    pollAt=DateTime.UtcNow.AddMilliseconds(300);continue;
+                }
+                var receivedAt=DateTime.UtcNow;
+                pending.Add(commandId,new PendingCommand{Lane=Field(command,"lane"),Deadline=receivedAt.AddSeconds(65),HeartbeatAt=receivedAt.AddMilliseconds(250)});
+                Send(command);
             }
         }catch{return 1;}
         finally{try{Request("/disconnect",new{session});}catch{}}

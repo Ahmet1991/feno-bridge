@@ -2,8 +2,8 @@ import {test,expect} from 'bun:test';
 import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
-import {randomUUID} from 'node:crypto';
-import {buildCodexTaskCommand,codexTaskTabBudget,createCodexTaskManager,filterCodexTaskCatalog} from '../src/pc-control/codex-tasks';
+import {createHash,randomUUID} from 'node:crypto';
+import {buildCodexTaskCommand,codexTaskTabBudget,codexTaskWaitsOnItself,createCodexTaskManager,filterCodexTaskCatalog} from '../src/pc-control/codex-tasks';
 import {PcAuthorizer} from '../src/pc-control/authorization';
 import {PC_FULL_PERMISSIONS} from '../src/pc-control/types';
 import type {PcCommandSpec} from '../src/pc-control/jobs';
@@ -48,25 +48,232 @@ function fixture(options:Partial<Parameters<typeof createCodexTaskManager>[0]>={
   const directory=mkdtempSync(join(tmpdir(),'codex-task-test-'));
   let locked=false,alive=false,health=true,installed=true,tabs:number|null=2,now=Date.now(),stopCount=0;
   let complete:(r:{exitCode:number})=>void=()=>{},spec:PcCommandSpec|undefined;
-  let output:(bytes:Buffer)=>void=()=>{};
+  const launches:{spec:PcCommandSpec;cwd:string}[]=[];
+  let output:(bytes:Buffer)=>void=()=>{},errorOutput:(bytes:Buffer)=>void=()=>{};
   const files={
     ensurePrivateDirectory:(p:string)=>mkdirSync(p,{recursive:true}),
     assertPrivatePath:(_p:string)=>{},
     readPrivateFile:(p:string,max:number)=>{const b=readFileSync(p);if(b.length>max)throw Error('large');return b;},
     writePrivateAtomic:(p:string,b:Buffer)=>writeFileSync(p,b),
-    inspectProcess:(_pid:number)=>({state:alive?'alive':'dead',startTime:'fixture'}),
+    inspectProcess:(pid:number)=>({state:pid===process.pid||alive?'alive':'dead',startTime:'fixture'}),
   };
   const make=()=>createCodexTaskManager({directory,files,acquireLock:()=>{
     if(locked)throw Object.assign(Error('busy'),{code:'pc_resource_busy'});locked=true;return {close(){locked=false;}};
   },health:async()=>health,activeTabs:async()=>tabs,executable:()=>installed?{command:'fixture.exe'}:undefined,
   catalog:()=>catalog,port:()=>17841,isGitRepo:()=>true,clock:()=>now,minuteMs:50,heartbeatMs:10,
-  spawn:(s,_cwd,stdout)=>{spec=s;output=stdout;alive=true;const exited=new Promise<{exitCode:number}>(resolve=>{complete=r=>{alive=false;resolve(r);};});
+  spawn:(s,cwd,stdout,stderr)=>{spec=s;launches.push({spec:s,cwd});output=stdout;errorOutput=stderr;alive=true;const exited=new Promise<{exitCode:number}>(resolve=>{complete=r=>{alive=false;resolve(r);};});
     return {pid:1234,exited,terminate(){stopCount++;complete({exitCode:1});}};},...options});
   const manager=make(),input={projectRoot:directory,title:'fixture',prompt:'private prompt'};
   return {directory,files,make,manager,input,setHealth:(v:boolean)=>health=v,setInstalled:(v:boolean)=>installed=v,setTabs:(v:number|null)=>tabs=v,
     tick:()=>{now+=1000;},complete:(code=0)=>complete({exitCode:code}),write:(s:string)=>output(Buffer.from(s)),
+    writeError:(s:string)=>errorOutput(Buffer.from(s)),launches,
+    succeed(){writeFileSync(join(dirname(spec!.stdinFile!),'son.md'),'FENO_DURUM: TAMAM\n');complete({exitCode:0});},
     get spec(){return spec!;},get stopCount(){return stopCount;},cleanup:async()=>{await manager.interrupt();rmSync(directory,{recursive:true,force:true});}};
 }
+const sessionId='01a20ec4-0ad8-7ff3-add4-5e41592956fa';
+const connectionError='ERROR: Reconnecting... 5/5\nERROR: stream disconnected before completion: connection refused (os error 10061)';
+const socketReset='ERROR: Reconnecting... 5/5\nERROR: stream disconnected before completion: Transport error: network error: error decoding response body';
+const waitingForNetwork=(delay:string)=>
+  '2026-11-27T07:39:50.085551Z  WARN codex_core::responses_retry: stream connection failed; waiting to retry turn_id='+sessionId+
+  ' error=Connection failed: error sending request retry_delay='+delay+'\nERROR: Reconnecting... waiting for network\n';
+
+async function until(check:()=>boolean){
+  const end=performance.now()+500;
+  while(!check()&&performance.now()<end)await Bun.sleep(5);
+  expect(check()).toBe(true);
+}
+
+test('a transient exit resumes the same session and retains task ownership and pinned route',async()=>{
+  const f=fixture();
+  try{
+    const task=await f.manager.start(f.input),dir=dirname(f.spec.stdinFile!);
+    const first=f.spec;
+    expect(readFileSync(first.stdinFile!,'utf8')).toContain('FENO_DURUM: EKSIK');
+    f.writeError('session id: '+sessionId.slice(0,20));
+    f.writeError(sessionId.slice(20)+'\n');
+    f.tick();
+    await until(()=>JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).sessionId===sessionId);
+    f.writeError(socketReset);f.complete(1);
+    await until(()=>f.launches.length===2);
+    const {spec,cwd}=f.launches[1]!;
+    expect(spec.args.slice(0,2)).toEqual(['exec','resume']);
+    expect(spec.args.slice(-4)).toEqual(['-o',join(dir,'son.md'),sessionId,'-']);
+    expect(spec.args).not.toContain('-C');
+    expect(spec.args.slice(2,-4)).toEqual(first.args.slice(1,-5));
+    expect(cwd).toBe(f.input.projectRoot);
+    expect(readFileSync(spec.stdinFile!,'utf8')).toContain('kaldığın yerden');
+    expect(f.manager.list()[0]).toMatchObject({state:'running',attempts:1});
+    await expect(f.make().start(f.input)).rejects.toThrow('pc_codex_busy');
+    f.succeed();
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'completed',attempts:1});
+  }finally{await f.cleanup();}
+});
+
+test('unclassified terminal errors and tasks without a session are never resumed',async()=>{
+  for(const [id,error] of [[sessionId,'ERROR: Reconnecting... 5/5\nERROR: stream disconnected before completion: Invalid Value: tools'],[null,connectionError]] as const){
+    const f=fixture();
+    try{
+      const task=await f.manager.start(f.input);
+      if(id)f.writeError('session id: '+id+'\n');
+      f.writeError(error);f.complete(1);
+      expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'failed',attempts:0});
+      expect(f.launches).toHaveLength(1);
+    }finally{await f.cleanup();}
+  }
+});
+
+test('transient exits are resumed at most three times',async()=>{
+  const f=fixture();
+  try{
+    const task=await f.manager.start(f.input);
+    f.writeError('session id: '+sessionId+'\n');
+    for(let i=0;i<4;i++){
+      await until(()=>f.launches.length===i+1);
+      f.writeError(connectionError);f.complete(1);
+    }
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'failed',attempts:3});
+    expect(f.launches).toHaveLength(4);
+  }finally{await f.cleanup();}
+});
+
+test('connection recovery waits for health and fails without spawning if the bridge stays down',async()=>{
+  for(const recovers of [true,false]){
+    let probes=0;
+    const f=fixture({recoveryPollMs:5,recoveryTimeoutMs:60,health:async()=>++probes<=2||(recovers&&probes>=4)});
+    try{
+      const task=await f.manager.start(f.input);
+      f.writeError('session id: '+sessionId+'\n'+connectionError);f.complete(1);
+      if(recovers){await until(()=>f.launches.length===2);f.succeed();}
+      expect(await f.manager.wait(task.taskId,1)).toMatchObject(recovers?{state:'completed',attempts:1}:{state:'failed',attempts:0});
+      expect(probes).toBeGreaterThanOrEqual(4);
+      expect(f.launches).toHaveLength(recovers?2:1);
+    }finally{await f.cleanup();}
+  }
+});
+
+test('the recovery gap remains running and can be cancelled from the launcher or overall deadline',async()=>{
+  for(const cancel of [true,false]){
+    let probes=0;
+    const f=fixture({minuteMs:150,recoveryTimeoutMs:10000,
+      health:async()=>++probes<=2?true:new Promise<boolean>(()=>{})});
+    try{
+      const task=await f.manager.start({...f.input,timeoutMinutes:1});
+      f.writeError('session id: '+sessionId+'\n'+connectionError);f.complete(1);
+      await until(()=>probes===3);
+      expect(f.manager.list()[0]).toMatchObject({state:'running',attempts:0});
+      if(cancel){
+        const {requestCancel}=require('../launcher/electron/pc-codex-task-files.cjs');
+        requestCancel(f.files,join(f.directory,'codex-tasks'),task.taskId);
+      }
+      expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:cancel?'cancelled':'timed_out',attempts:0});
+      expect(f.launches).toHaveLength(1);
+    }finally{await f.cleanup();}
+  }
+});
+
+test('repeated Codex network backoff terminates the stalled process and resumes with exit proof',async()=>{
+  const f=fixture();
+  try{
+    const task=await f.manager.start(f.input);
+    f.writeError('session id: '+sessionId+'\n'+waitingForNetwork('5s'));
+    f.write(waitingForNetwork('10s'));
+    await Bun.sleep(15);
+    expect(f.stopCount).toBe(0);
+    f.writeError(waitingForNetwork('10s'));
+    await until(()=>f.launches.length===2);
+    expect(f.stopCount).toBe(1);
+    expect(f.spec.args.slice(-2)).toEqual([sessionId,'-']);
+    f.succeed();
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'completed',attempts:1});
+  }finally{await f.cleanup();}
+});
+
+test('a new process does not reset the original deadline',async()=>{
+  const f=fixture({minuteMs:700});
+  try{
+    const started=performance.now(),task=await f.manager.start({...f.input,timeoutMinutes:1});
+    await Bun.sleep(450);
+    f.writeError('session id: '+sessionId+'\n'+connectionError);f.complete(1);
+    await until(()=>f.launches.length===2);
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'timed_out',attempts:1});
+    expect(performance.now()-started).toBeLessThan(1050);
+  }finally{await f.cleanup();}
+});
+
+test('zero exit with an incomplete or absent status gets one completion retry',async()=>{
+  for(const [final,verified] of [['FENO_DURUM: EKSIK - kontrol bekliyor',true],['FENO_DURUM: TAMAM\nsonradan eklenen metin',false]] as const){
+    const f=fixture();
+    try{
+      const task=await f.manager.start(f.input),file=join(dirname(f.spec.stdinFile!),'son.md');
+      f.writeError('session id: '+sessionId+'\n');
+      writeFileSync(file,final);f.complete();
+      await until(()=>f.launches.length===2);
+      expect(readFileSync(file,'utf8')).toBe('');
+      expect(readFileSync(f.spec.stdinFile!,'utf8')).toContain('eksikleri tamamla');
+      if(verified)f.succeed();else f.complete();
+      expect(await f.manager.wait(task.taskId,1)).toMatchObject(verified?{state:'completed',attempts:1}:
+        {state:'failed',attempts:1,error:'pc_codex_task_incomplete',finalMessage:final,finalMessageTruncated:false});
+      expect(f.launches).toHaveLength(2);
+    }finally{await f.cleanup();}
+  }
+});
+
+test('an incomplete retry exposes the latest summary and its redacted reason after reopening',async()=>{
+  const f=fixture();
+  try{
+    const task=await f.manager.start(f.input),file=join(dirname(f.spec.stdinFile!),'son.md');
+    f.writeError('session id: '+sessionId+'\n');
+    writeFileSync(file,'İlk özet\nFENO_DURUM: EKSIK - ilk sebep');f.complete();
+    await until(()=>f.launches.length===2);
+    writeFileSync(file,'Son özet\n'+'ü'.repeat(20000)+'\nFENO_DURUM: EKSIK - izin yok, password=private-value\r\n\r\n');f.complete();
+    await f.manager.wait(task.taskId,1);
+    const result=await f.make().wait(task.taskId,1);
+    expect(result).toMatchObject({state:'failed',attempts:1,error:'pc_codex_task_incomplete',finalMessageTruncated:true,
+      incompleteReason:'izin yok, password=[REDACTED]'});
+    if(result.finalMessage===undefined)throw Error('missing incomplete result');
+    expect(result.finalMessage).toStartWith('Son özet\n');
+  }finally{await f.cleanup();}
+});
+
+test('a connection exit during the completion retry resumes without consuming a second completion retry',async()=>{
+  const f=fixture();
+  try{
+    const task=await f.manager.start(f.input),file=join(dirname(f.spec.stdinFile!),'son.md');
+    f.writeError('session id: '+sessionId+'\n');
+    writeFileSync(file,'Özet\nFENO_DURUM: EKSIK - ilk sebep');f.complete();
+    await until(()=>f.launches.length===2);
+    f.writeError(connectionError);f.complete(1);
+    await until(()=>f.launches.length===3);
+    expect(f.spec.args.slice(-2)).toEqual([sessionId,'-']);
+    expect(readFileSync(f.spec.stdinFile!,'utf8')).toContain('eksikleri tamamla');
+    f.complete();
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'failed',attempts:2,error:'pc_codex_task_incomplete',
+      finalMessage:'Özet\nFENO_DURUM: EKSIK - ilk sebep',incompleteReason:'ilk sebep'});
+    expect(f.launches).toHaveLength(3);
+  }finally{await f.cleanup();}
+});
+
+test('a zero exit without a final status or session cannot complete the task',async()=>{
+  const f=fixture();
+  try{
+    const task=await f.manager.start(f.input);f.complete();
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'failed',attempts:0,error:'pc_codex_task_incomplete'});
+  }finally{await f.cleanup();}
+});
+
+test('the task accepts completion status with the Web transport Markdown escape',async()=>{
+  for(const status of ['TAMAM','EKSIK - FENO\\_PATCH\\_LIVE\\_REASON']){
+    const f=fixture();
+    try{
+      const task=await f.manager.start(f.input),message='Özet\nFENO\\_DURUM: '+status;
+      writeFileSync(join(dirname(f.spec.stdinFile!),'son.md'),message);f.complete();
+      const expected=status==='TAMAM'?{state:'completed',attempts:0,finalMessage:message}:
+        {state:'failed',attempts:0,error:'pc_codex_task_incomplete',finalMessage:message,incompleteReason:'FENO_PATCH_LIVE_REASON'};
+      expect(await f.manager.wait(task.taskId,1)).toMatchObject(expected);
+    }finally{await f.cleanup();}
+  }
+});
+
 test('input and preflight limits, exclusive ownership across managers',async()=>{
   const f=fixture();try{
     for(const invalid of [{title:'x'.repeat(81)},{prompt:'ü'.repeat(32769)},{maxSubagents:5},{maxSubagents:-1},{timeoutMinutes:241},{timeoutMinutes:0}]){
@@ -99,17 +306,32 @@ test('result truncation, masked paginated logs, spawn count and heartbeat',async
     expect(JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).updatedAt).toBeGreaterThan(f.manager.list()[0]!.startedAt);
     const page=f.manager.logs(task.taskId,0);expect(page.lines).toHaveLength(250);expect(page.lines.join('\n')).not.toContain('private-value');
     expect(f.manager.logs(task.taskId,page.nextCursor).lines).toHaveLength(12);
-    writeFileSync(join(dir,'son.md'),'ü'.repeat(20000));f.complete();
+    writeFileSync(join(dir,'son.md'),'ü'.repeat(20000)+'\nFENO_DURUM: TAMAM\r\n\r\n');f.complete();
     const result=await f.manager.wait(task.taskId,1);expect(result).toMatchObject({state:'completed',subagentsStarted:1,finalMessageTruncated:true});
-    if(!('finalMessage' in result))throw Error('missing final message');
+    if(result.finalMessage===undefined)throw Error('missing final message');
     expect(Buffer.byteLength(result.finalMessage)).toBe(32768);expect(f.make().logs(task.taskId,0).lines).toEqual(page.lines);
   }finally{await f.cleanup();}
 });
+test('terminal wait persists resultSeenAt once in the shared task record',async()=>{
+  const f=fixture();try{
+    const task=await f.manager.start(f.input);
+    const file=join(dirname(f.spec.stdinFile!),'state.json');
+    expect(JSON.parse(readFileSync(file,'utf8')).resultSeenAt).toBeUndefined();
+    f.succeed();
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'completed'});
+    const seen=JSON.parse(readFileSync(file,'utf8')).resultSeenAt;
+    expect(Number.isSafeInteger(seen)).toBe(true);
+    expect(seen).toBeGreaterThanOrEqual(JSON.parse(readFileSync(file,'utf8')).endedAt);
+    expect(await f.make().wait(task.taskId,1)).toMatchObject({state:'completed'});
+    expect(JSON.parse(readFileSync(file,'utf8')).resultSeenAt).toBe(seen);
+  }finally{await f.cleanup();}
+});
+
 test('wait reports a fresh tab count when the task exits during the wait',async()=>{
   const f=fixture();try{
     f.setTabs(0);const task=await f.manager.start(f.input);
     f.setTabs(4);const wait=f.manager.wait(task.taskId,1);
-    await Bun.sleep(20);f.setTabs(0);f.complete();
+    await Bun.sleep(20);f.setTabs(0);f.succeed();
     expect(await wait).toMatchObject({state:'completed',activeTabs:0});
   }finally{await f.cleanup();}
 });
@@ -117,14 +339,14 @@ test('wait retries an unavailable tab observation and never invents zero',async(
   let probes=0;
   const f=fixture({activeTabs:async()=>{probes++;return probes===1?0:probes===2?null:3;}});
   try{
-    const task=await f.manager.start(f.input);f.complete();
+    const task=await f.manager.start(f.input);f.succeed();
     expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'completed',activeTabs:3});
     expect(probes).toBe(3);
   }finally{await f.cleanup();}
   let attempts=0;
   const missing=fixture({activeTabs:async()=>++attempts===1?0:null});
   try{
-    const task=await missing.manager.start(missing.input);missing.complete();
+    const task=await missing.manager.start(missing.input);missing.succeed();
     expect(await missing.manager.wait(task.taskId,1)).toMatchObject({state:'completed',activeTabs:null});
     expect(attempts).toBe(3);
   }finally{await missing.cleanup();}
@@ -137,7 +359,7 @@ test('wait discards a running tab snapshot if the process exits during that obse
     return 0;
   }});
   try{
-    const task=await f.manager.start(f.input);onFirstWaitProbe=()=>f.complete();
+    const task=await f.manager.start(f.input);onFirstWaitProbe=()=>f.succeed();
     expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'completed',activeTabs:0});
     expect(probes).toBe(3);
   }finally{await f.cleanup();}
@@ -146,7 +368,7 @@ test('a hung tab observation cannot indefinitely delay the task result',async()=
   let probes=0;
   const f=fixture({activeTabs:async()=>++probes===1?0:new Promise<null>(()=>{})});
   try{
-    const task=await f.manager.start(f.input);f.complete();
+    const task=await f.manager.start(f.input);f.succeed();
     const started=performance.now();
     expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'completed',activeTabs:null});
     expect(performance.now()-started).toBeLessThan(1000);
@@ -158,7 +380,7 @@ test('launcher cancel.request stops the contained job and records cancelled',asy
     const directory=join(f.directory,'codex-tasks');
     const {requestCancel}=require('../launcher/electron/pc-codex-task-files.cjs');
     requestCancel(f.files,directory,task.taskId);
-    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'cancelled'});
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'cancelled',attempts:0});
     expect(f.stopCount).toBe(1);
   }finally{await f.cleanup();}
 });
@@ -203,6 +425,17 @@ test('MCP task tools require both permissions and are absent in DEV',async()=>{
       }
       const invalid=await client.callTool({name:'pc_codex_task_start',arguments:{...f.input,maxSubagents:5}});
       expect(invalid.isError).toBe(true);
+      const spoofed=await client.callTool({name:'pc_codex_task_start',arguments:{...f.input,sourceSession:'a'.repeat(64)}});
+      expect(spoofed.isError).toBe(true);
+      const source='opaque-host-conversation';
+      const started=await client.callTool({name:'pc_codex_task_start',arguments:f.input,_meta:{'openai/session':source}});
+      expect(started.structuredContent).toMatchObject({ok:true,data:{state:'running'}});
+      const startedData=(started.structuredContent as {data:{taskId:string;chatReceipt:string}}).data;
+      expect(startedData.chatReceipt).toBe('FENO_GOREV '+startedData.taskId);
+      expect(JSON.stringify(started.structuredContent)).not.toContain(source);
+      const record=JSON.parse(readFileSync(join(dirname(f.spec.stdinFile!),'state.json'),'utf8'));
+      expect(record.sourceSession).toBe(createHash('sha256').update(source).digest('hex'));
+      expect(JSON.stringify(record)).not.toContain(source);
     }finally{await client.close();await server.close();await f.cleanup();}
   }
 });
@@ -239,9 +472,9 @@ windowsTest('task cancellation and deadline kill actual fake child and grandchil
 test('timeout, close interruption and dead-process startup recovery',async()=>{
   const f=fixture();try{
     const timed=await f.manager.start({...f.input,timeoutMinutes:1});
-    expect(await f.manager.wait(timed.taskId,1)).toMatchObject({state:'timed_out'});
+    expect(await f.manager.wait(timed.taskId,1)).toMatchObject({state:'timed_out',attempts:0});
     const interrupted=await f.manager.start(f.input);await f.manager.interrupt();
-    expect(await f.manager.wait(interrupted.taskId,1)).toMatchObject({state:'interrupted'});
+    expect(await f.manager.wait(interrupted.taskId,1)).toMatchObject({state:'interrupted',attempts:0});
     const id=randomUUID(),old=randomUUID(),base=join(f.directory,'codex-tasks');
     for(const [taskId,state,updatedAt] of [[id,'running',Date.now()],[old,'completed',Date.now()-8*86400000]] as const){
       mkdirSync(join(base,taskId));writeFileSync(join(base,taskId,'state.json'),JSON.stringify({taskId,title:'old',state,pid:1234,startedAt:updatedAt,updatedAt,endedAt:state==='running'?null:updatedAt,subagentsStarted:0}));
@@ -249,4 +482,84 @@ test('timeout, close interruption and dead-process startup recovery',async()=>{
     const reopened=f.make();expect(reopened.list().find(r=>r.taskId===id)?.state).toBe('interrupted');expect(existsSync(join(base,old))).toBe(false);
     expect(f.stopCount).toBe(2);
   }finally{await f.cleanup();}
+});
+
+test('the task prompt names its own Feno id and forbids waiting on it or on subagents across turns',async()=>{
+  const f=fixture();
+  try{
+    const task=await f.manager.start(f.input);
+    const prompt=readFileSync(f.spec.stdinFile!,'utf8');
+    expect(prompt).toContain('Bu Feno görevinin kendi kimliği '+task.taskId);
+    expect(prompt).toContain('alt ajan için FENO_DURUM: BEKLE yazma');
+    expect(codexTaskWaitsOnItself('FENO_DURUM: BEKLE - '+task.taskId.slice(0,8).toUpperCase()+' çalışıyor',task.taskId)).toBe(true);
+    expect(codexTaskWaitsOnItself('FENO_DURUM: BEKLE - terminal 0f0f0f0f sürüyor','5f3a9c21-0000-4000-8000-000000000000')).toBe(false);
+  }finally{await f.cleanup();}
+});
+
+test('a BEKLE status for another job resumes the wait and keeps the own task id off-limits',async()=>{
+  const f=fixture({taskWaitPollMs:1});
+  try{
+    const task=await f.manager.start(f.input),dir=dirname(f.spec.stdinFile!);
+    f.writeError('session id: '+sessionId+'\n');
+    const other=task.taskId.startsWith('0f0f0f0f')?'1e1e1e1e':'0f0f0f0f';
+    writeFileSync(join(dir,'son.md'),'FENO_DURUM: BEKLE - terminal '+other+' derleme sürüyor\n');f.complete(0);
+    await until(()=>f.launches.length===2);
+    const resumed=readFileSync(f.launches[1]!.spec.stdinFile!,'utf8');
+    expect(resumed).toContain('kendi iş kimliğiyle sorgula (bu Feno görevinin '+task.taskId+' kimliğiyle değil)');
+    expect(resumed).toContain('alt ajanlar tur bitince kapandı');
+    f.succeed();
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'completed',attempts:1});
+  }finally{await f.cleanup();}
+});
+
+test('a BEKLE status naming the task itself is not a wait: one completion retry, then pc_codex_self_wait',async()=>{
+  const f=fixture({taskWaitPollMs:1});
+  try{
+    const task=await f.manager.start(f.input),dir=dirname(f.spec.stdinFile!);
+    f.writeError('session id: '+sessionId+'\n');
+    const waitOnSelf=()=>{writeFileSync(join(dir,'son.md'),'Görev sürüyor.\nFENO_DURUM: BEKLE - '+task.taskId.slice(0,8)+' hâlâ running\n');f.complete(0);};
+    waitOnSelf();
+    await until(()=>f.launches.length===2);
+    const resumed=readFileSync(f.launches[1]!.spec.stdinFile!,'utf8');
+    expect(resumed).toContain('kendini bekleyemezsin');
+    expect(resumed).toContain(task.taskId);
+    waitOnSelf();
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'failed',error:'pc_codex_self_wait',attempts:1});
+    expect(f.launches).toHaveLength(2);
+  }finally{await f.cleanup();}
+});
+
+test('a launcher browser channel failure is resumed like a lost connection',async()=>{
+  const f=fixture();
+  try{
+    const task=await f.manager.start(f.input);
+    f.writeError('session id: '+sessionId+'\n');
+    f.writeError('ERROR: Reconnecting... 5/5\nERROR: stream disconnected before completion: Launcher browser control channel failed: HTTP 400: Browser idle document did not commit within 10000ms\n');
+    f.complete(1);
+    await until(()=>f.launches.length===2);
+    expect(readFileSync(f.launches[1]!.spec.stdinFile!,'utf8')).toContain('Bağlantı koptu');
+    f.succeed();
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'completed',attempts:1});
+  }finally{await f.cleanup();}
+});
+
+test('a failed exit observation keeps the task busy until its process is gone, then releases the lock',async()=>{
+  let rejectExit:(error:Error)=>void=()=>{},processAlive=true;
+  const files={} as Parameters<typeof createCodexTaskManager>[0]['files'];
+  const f=fixture({files,exitProbeMs:5,spawn:()=>({pid:4321,exited:new Promise<{exitCode:number}>((_resolve,reject)=>{rejectExit=reject;}),
+    terminate(){rejectExit(Error('terminated'));}})});
+  Object.assign(files,f.files,{inspectProcess:(pid:number)=>({state:pid===process.pid||processAlive?'alive':'dead',startTime:'fixture'})});
+  try{
+    const task=await f.manager.start(f.input);
+    rejectExit(Object.assign(Error('pc_job_containment_failed'),{operation:'PeekNamedPipe'}));
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'failed',error:'pc_codex_exit_unconfirmed'});
+    await expect(f.manager.start(f.input)).rejects.toThrow('pc_codex_busy');
+    await Bun.sleep(30);
+    await expect(f.make().start(f.input)).rejects.toThrow('pc_codex_busy');
+    processAlive=false;
+    const next=await f.manager.start(f.input);
+    expect(next.taskId).not.toBe(task.taskId);
+    // Both tasks can start within one millisecond, so find the new one by id, not list order.
+    expect(f.manager.list().find(task=>task.taskId===next.taskId)).toMatchObject({state:'running'});
+  }finally{processAlive=false;await f.cleanup();}
 });

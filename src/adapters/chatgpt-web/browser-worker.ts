@@ -151,6 +151,14 @@ export const CHATGPT_TURN_NO_PROGRESS_MS = 15 * 60_000;
 export const MAX_CHATGPT_CONNECTOR_TRIGGER_ATTEMPTS = 3;
 const CHATGPT_CONNECTOR_MENTION_QUERY = "@codex";
 const CHATGPT_CONNECTOR_ACTION_TIMEOUT_MS = 10_000;
+/**
+ * How long another connector's pill may sit in the composer before the selection starts over.
+ * 27-28.11: Enter on the proven "Codex Native2" row sometimes put another connector's pill in the
+ * composer, most likely the menu's first row "Codex Zero Risk" after a slow page redrew the menu
+ * and moved the highlight back. The pill never changed, but the turn waited the full 10 s and then
+ * failed. All 214 confirmed selections had the right pill at the first check.
+ */
+export const CHATGPT_OTHER_CONNECTOR_GRACE_MS = 2_000;
 // Mention typing is a multi-key operation on the shared Electron renderer, not one click.
 export const CHATGPT_CONNECTOR_MENTION_TIMEOUT_MS = 25_000;
 export const CHATGPT_COMPOSER_RECOVERY_TIMEOUT_MS = 20_000;
@@ -221,6 +229,16 @@ export const CHATGPT_RETAINED_CONVERSATION_EVIDENCE_SELECTOR = [
   CHATGPT_BROWSER_ASSISTANT_TURN_SELECTOR,
   "[data-chatgpt-agent-turn-start]",
 ].join(", ");
+/**
+ * How long a reloaded conversation may take to draw its messages after the composer appears.
+ * 27-28.11: the pre-send recovery reloads the saved chat, waits for the composer and checked the
+ * messages once. 7 of 8 recoveries failed with "retained conversation lost ... moved=false
+ * assistantTurns=0". The page was still on the same /c/<id>, but 8-13 s after the reload it showed
+ * only the sidebar and none of the conversation's messages, which it had shown before the reload.
+ * Each failure made Codex resend the whole context into a new chat.
+ */
+export const CHATGPT_RETAINED_CONVERSATION_RENDER_WAIT_MS = 45_000;
+const CHATGPT_RETAINED_CONVERSATION_POLL_MS = 500;
 
 /** An assistant response that so far shows only agent activity; see submissionDomState. */
 const CHATGPT_AGENT_TURN_IDENTITY_PREFIX = "agent:";
@@ -265,6 +283,8 @@ class ChatGptConnectorCatalogStaleError extends Error {
 
 interface ChatGptConnectorAttemptBudget {
   triggerAttempts: number;
+  // A proven row can still fail to commit its chip. Recovery can try the other input path.
+  activationPreference?: "pointer" | "keyboard";
 }
 
 function chatGptConnectorUnavailableError(message: string): ChatGptWebAdapterError {
@@ -407,12 +427,21 @@ export class ChatGptBrowserStageTimeoutError extends Error {
   }
 }
 
-/** Only pre-send transport/renderer failures qualify; wrong connector identities stay fail-closed. */
+/** Exact menu row was activated but its selected chip never became verifiable. */
+export class ChatGptConnectorSelectionUnconfirmedError extends Error {
+  constructor(appName: string) {
+    super(`ChatGPT composer did not select ${JSON.stringify(appName)} connector`);
+    this.name = "ChatGptConnectorSelectionUnconfirmedError";
+  }
+}
+
+/** Only pre-send failures qualify; wrong connector identities stay fail-closed. */
 export function isRecoverableChatGptPromptPreparationError(error: unknown): boolean {
   if (error instanceof ChatGptPersistentBrowserStateError) {
     return error.errors.length > 0 && isRecoverableChatGptPromptPreparationError(error.errors[0]);
   }
   return error instanceof ChatGptBrowserObservationTimeoutError
+    || error instanceof ChatGptConnectorSelectionUnconfirmedError
     || (error instanceof ChatGptBrowserStageTimeoutError && error.stage === "prompt_attachment")
     || (error instanceof Error && error.name === "TimeoutError");
 }
@@ -1628,6 +1657,21 @@ export function remainingStageBudgetMs(
 // Allow the observed ~12s busy-page reads headroom; explicit shorter stage
 // budgets and the separate 30s liveness ceiling still apply.
 export const CHATGPT_BROWSER_OBSERVATION_PROBE_TIMEOUT_MS = 15_000;
+/**
+ * 28.11: the least time a DOM probe gets when its caller's own deadline is closer. A busy page
+ * answered a probe in about 1.5 s, but a probe started near the end of the connector-selection
+ * wait got only what was left, down to 1 ms. It ran out and failed the whole turn with "DOM
+ * observation did not respond within 1532ms" while the page was still answering. A probe that
+ * started before the deadline may finish a little after it; the caller's deadline still decides.
+ */
+export const CHATGPT_BROWSER_OBSERVATION_PROBE_FLOOR_MS = 5_000;
+
+export function chatGptObservationProbeBudgetMs(deadline: number, now = Date.now()): number {
+  return Math.min(
+    CHATGPT_BROWSER_OBSERVATION_PROBE_TIMEOUT_MS,
+    Math.max(CHATGPT_BROWSER_OBSERVATION_PROBE_FLOOR_MS, deadline - now),
+  );
+}
 export const MAX_CHATGPT_BROWSER_PAGE_REBINDS = 2;
 /**
  * 30.09: a 186k-token conversation kept ChatGPT's React renderer busy in back-to-back renders of
@@ -2995,6 +3039,23 @@ export function chatGptPromptFilePayloads(
  * exactly where the user put it; only a missing or foreign one is replaced, and always with a
  * position inside this composer, so an insert can never land in another element.
  */
+/** Runs in the page: the composer's document text, without pills and decorative widgets. */
+export function composerPromptText(element: HTMLElement): string {
+  const clone = element.cloneNode(true) as HTMLElement;
+  // ChatGPT renders a Google Drive URL as a rich link whose decorative icon widget carries an
+  // inline <style>. The widget is not document text and is not sent, but its CSS reached
+  // textContent: each Drive link added ~593 characters and failed long turns as a prompt
+  // mismatch (28.11, expected 77315 vs observed 78501 for two links). The URL text remains.
+  clone.querySelectorAll(
+    '[data-id^="plugin:"][data-keyword], [app-mention-display-name], [data-inline-selection-pill-cursor-target], .ProseMirror-widget, [data-inline-url-icon], style, script, svg',
+  )
+    .forEach(part => part.remove());
+  return [...clone.childNodes]
+    .map(child => child.textContent ?? "")
+    .join("\n")
+    .trimStart();
+}
+
 export function insertPlainTextIntoComposer(element: HTMLElement, value: string): boolean {
   if (document.activeElement !== element) element.focus();
   if (document.activeElement !== element) return false;
@@ -3066,16 +3127,39 @@ export class ChatGptBrowserWorker {
     turn: Pick<BrowserTurn, "traceId" | "requireRetainedConversation">,
     moment: "before_turn" | "before_submission",
     expectedPath?: string,
+    afterReload?: { renderWaitMs: number; signal?: AbortSignal },
   ): Promise<string> {
-    const path = new URL(page.url()).pathname;
-    const assistantTurns = await withChatGptBrowserObservationTimeout(
-      page.locator(CHATGPT_RETAINED_CONVERSATION_EVIDENCE_SELECTOR).count(),
-    );
-    const moved = expectedPath !== undefined && path !== expectedPath;
-    if (!moved && assistantTurns > 0) return path;
+    const startedAt = Date.now();
+    const deadline = startedAt + (afterReload?.renderWaitMs ?? 0);
+    let path: string;
+    let assistantTurns: number;
+    let moved: boolean;
+    for (;;) {
+      path = new URL(page.url()).pathname;
+      assistantTurns = await withBrowserTurnAbort(
+        withChatGptBrowserObservationTimeout(page.locator(CHATGPT_RETAINED_CONVERSATION_EVIDENCE_SELECTOR).count()),
+        afterReload?.signal,
+      );
+      moved = expectedPath !== undefined && path !== expectedPath;
+      if (!moved && assistantTurns > 0) {
+        if (afterReload) {
+          console.info(
+            `[chatgpt-web] browser turn ${turn.traceId} retained conversation rendered ${Date.now() - startedAt}ms after its composer`,
+          );
+        }
+        return path;
+      }
+      // Only a reloaded page that is still on its conversation is given time to draw it.
+      if (moved || Date.now() >= deadline) break;
+      await withBrowserTurnAbort(
+        new Promise(resolveSleep => setTimeout(resolveSleep, CHATGPT_RETAINED_CONVERSATION_POLL_MS)),
+        afterReload?.signal,
+      );
+    }
     console.warn(
       `[chatgpt-web] browser turn ${turn.traceId} retained conversation lost ${moment}`
-      + ` page=${path.startsWith("/c/") ? "/c/<id>" : path} moved=${moved} assistantTurns=${assistantTurns}`,
+      + ` page=${path.startsWith("/c/") ? "/c/<id>" : path} moved=${moved} assistantTurns=${assistantTurns}`
+      + (afterReload ? ` waitedMs=${Date.now() - startedAt}` : ""),
     );
     // Follow-ups and compaction handoffs exist only inside the retained conversation, and their
     // callers already treat this code as "fall back" (fresh compaction, best-effort follow-up).
@@ -3629,10 +3713,7 @@ export class ChatGptBrowserWorker {
     while (Date.now() < deadline) {
       throwIfPromptAttachmentAborted(abortSignal);
       count = await withBrowserTurnAbort(
-        withChatGptBrowserObservationTimeout(
-          composers.count(),
-          Math.max(1, Math.min(CHATGPT_BROWSER_OBSERVATION_PROBE_TIMEOUT_MS, deadline - Date.now())),
-        ),
+        withChatGptBrowserObservationTimeout(composers.count(), chatGptObservationProbeBudgetMs(deadline)),
         abortSignal,
       );
       if (count === 1) return composers.first();
@@ -3640,7 +3721,7 @@ export class ChatGptBrowserWorker {
         const main = await withBrowserTurnAbort(
           withChatGptBrowserObservationTimeout(
             mainChatGptComposerIndex(composers),
-            Math.max(1, Math.min(CHATGPT_BROWSER_OBSERVATION_PROBE_TIMEOUT_MS, deadline - Date.now())),
+            chatGptObservationProbeBudgetMs(deadline),
           ),
           abortSignal,
         ).catch(() => undefined);
@@ -4259,17 +4340,7 @@ export class ChatGptBrowserWorker {
 
   private async attachedPromptText(page: Page, abortSignal?: AbortSignal, composer?: Locator): Promise<string> {
     const currentComposer = composer ?? await this.activeComposer(page, 30_000, abortSignal);
-    return currentComposer.evaluate(element => {
-      const clone = element.cloneNode(true) as HTMLElement;
-      clone.querySelectorAll(
-        '[data-id^="plugin:"][data-keyword], [app-mention-display-name], [data-inline-selection-pill-cursor-target]',
-      )
-        .forEach(part => part.remove());
-      return [...clone.childNodes]
-        .map(child => child.textContent ?? "")
-        .join("\n")
-        .trimStart();
-    }, undefined, { timeout: 20_000, signal: abortSignal });
+    return currentComposer.evaluate(composerPromptText, undefined, { timeout: 20_000, signal: abortSignal });
   }
 
   private async assertPromptAttached(
@@ -4305,9 +4376,9 @@ export class ChatGptBrowserWorker {
       .filter({ visible: true });
   }
 
-  private async connectorIsSelected(composer: Locator, abortSignal?: AbortSignal): Promise<boolean> {
+  private async selectedConnectorNames(composer: Locator, abortSignal?: AbortSignal): Promise<(string | null)[]> {
     const selected = this.selectedConnectorControl(composer);
-    const names = await withBrowserTurnAbort(
+    return await withBrowserTurnAbort(
       withChatGptBrowserObservationTimeout(selected.evaluateAll(elements => (
         elements.map(element => (
           element.getAttribute("data-keyword") ?? element.getAttribute("app-mention-display-name")
@@ -4315,6 +4386,20 @@ export class ChatGptBrowserWorker {
       ))),
       abortSignal,
     );
+  }
+
+  /**
+   * The name of a connector pill in the composer that is not this connector, if one is there.
+   * Only read while the exact connector is not selected.
+   */
+  private async otherSelectedConnector(composer: Locator, abortSignal?: AbortSignal): Promise<string | undefined> {
+    const names = await this.selectedConnectorNames(composer, abortSignal);
+    const other = names.find(name => name !== this.config.appName);
+    return other === undefined ? undefined : other ?? "unnamed";
+  }
+
+  private async connectorIsSelected(composer: Locator, abortSignal?: AbortSignal): Promise<boolean> {
+    const names = await this.selectedConnectorNames(composer, abortSignal);
     const exactMatches = names.filter(name => name === this.config.appName).length;
     if (exactMatches > 1) {
       throw new Error(`ChatGPT composer exposed duplicate ${JSON.stringify(this.config.appName)} connector selections`);
@@ -4740,7 +4825,7 @@ export class ChatGptBrowserWorker {
       };
       let highlighted = await rowHighlighted();
       let activatedByPointer = false;
-      if (!highlighted) {
+      if (!highlighted || attemptBudget.activationPreference === "pointer") {
         const visibleRowCount = await withBrowserTurnAbort(
           withChatGptBrowserObservationTimeout(menuRows.filter({ visible: true }).count()),
           abortSignal,
@@ -4748,7 +4833,8 @@ export class ChatGptBrowserWorker {
         // A single proven, on-screen row does not need keyboard navigation. Hidden or
         // ambiguous menus still require exact keyboard-highlight proof.
         const viewport = page.viewportSize?.();
-        const bounds = visibleRowCount === 1 && viewport && viewport.width > 1 && viewport.height > 1
+        const bounds = attemptBudget.activationPreference !== "keyboard"
+          && visibleRowCount === 1 && viewport && viewport.width > 1 && viewport.height > 1
           ? await withBrowserTurnAbort(withChatGptBrowserObservationTimeout(appResult.boundingBox()), abortSignal)
           : null;
         if (viewport && bounds && bounds.width > 0 && bounds.height > 0
@@ -4762,6 +4848,7 @@ export class ChatGptBrowserWorker {
           } catch (error) {
             if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
             // Do not press Enter after an uncertain click. Reopen the menu safely below.
+            highlighted = false;
           }
         } else {
           for (let step = 0; step < visibleRowCount && !highlighted; step += 1) {
@@ -4808,10 +4895,38 @@ export class ChatGptBrowserWorker {
       // again while the selection commits. Wait for the exact name on the current editor;
       // never treat an arbitrary visible connector as successful selection.
       const selectionDeadline = Date.now() + CHATGPT_CONNECTOR_ACTION_TIMEOUT_MS;
+      const selectionUnconfirmed = () => {
+        // Only the existing pre-send recovery may retry this, after proving no submission.
+        // Prefer the other activation method where the viewport and exact row permit it.
+        attemptBudget.activationPreference = activatedByPointer ? "keyboard" : "pointer";
+        return new ChatGptConnectorSelectionUnconfirmedError(this.config.appName);
+      };
       let pendingCaptured = false;
+      let otherConnectorSince: number | undefined;
       while (!await this.connectorIsSelected(selectedComposer, abortSignal)) {
+        // Another connector's pill means the menu took the activation, so nothing was sent: a
+        // submitted message leaves the composer empty. Start the selection over within the same
+        // trigger budget instead of waiting for a pill that does not change.
+        const otherConnector = await this.otherSelectedConnector?.(selectedComposer, abortSignal);
+        if (otherConnector === undefined) {
+          otherConnectorSince = undefined;
+        } else if (Date.now() - (otherConnectorSince ??= Date.now()) >= CHATGPT_OTHER_CONNECTOR_GRACE_MS) {
+          if (attemptBudget.triggerAttempts >= MAX_CHATGPT_CONNECTOR_TRIGGER_ATTEMPTS) {
+            throw selectionUnconfirmed();
+          }
+          attemptBudget.activationPreference = activatedByPointer ? "keyboard" : "pointer";
+          console.warn(
+            `[chatgpt-web] ChatGPT selected ${JSON.stringify(otherConnector)} instead of`
+            + ` ${JSON.stringify(this.config.appName)}; nothing was sent, selecting the connector again`,
+          );
+          await capture("connector-selection-other");
+          await this.clearChatGptComposerState(page);
+          throwIfPromptAttachmentAborted(abortSignal);
+          composer = await this.activeComposer(page, 30_000, abortSignal);
+          continue connectorHighlightRetry;
+        }
         if (Date.now() >= selectionDeadline) {
-          throw new Error(`ChatGPT composer did not select ${JSON.stringify(this.config.appName)} connector`);
+          throw selectionUnconfirmed();
         }
         if (!pendingCaptured) {
           pendingCaptured = true;
@@ -4821,7 +4936,7 @@ export class ChatGptBrowserWorker {
         throwIfPromptAttachmentAborted(abortSignal);
         const remainingSelectionMs = selectionDeadline - Date.now();
         if (remainingSelectionMs <= 0) {
-          throw new Error(`ChatGPT composer did not select ${JSON.stringify(this.config.appName)} connector`);
+          throw selectionUnconfirmed();
         }
         selectedComposer = await this.activeComposer(
           page, remainingSelectionMs, abortSignal,
@@ -6751,7 +6866,10 @@ export class ChatGptBrowserWorker {
                   },
                   verifyRetained: async () => {
                     await this.activeComposer(page, 30_000, signal);
-                    await this.assertRetainedConversation(page, turn, "before_submission", expectedPath);
+                    await this.assertRetainedConversation(page, turn, "before_submission", expectedPath, {
+                      renderWaitMs: CHATGPT_RETAINED_CONVERSATION_RENDER_WAIT_MS,
+                      signal,
+                    });
                   },
                   signal,
                 });

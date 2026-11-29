@@ -256,7 +256,9 @@ export function createChromeEngine(chrome,{idleMs=15000,captureMs=1300,recordIdl
   }
     check();
     if(action==='tabs'){
-      const windows=await wait(chrome.windows.getAll({populate:true,windowTypes:['normal']}));check();
+      // 28.11: ChatGPT installed as a Chrome app runs in an 'app' window; listing only 'normal' windows
+      // hid the user's chat, so Auto Resume never found it and no task notice arrived.
+      const windows=await wait(chrome.windows.getAll({populate:true,windowTypes:['normal','popup','app']}));check();
       return {windows:windows.filter(w=>!w.incognito).map(w=>({windowId:w.id,focused:w.focused,tabs:(w.tabs||[]).filter(t=>!t.incognito&&allowedUrl(t.url)).map(t=>({tabId:t.id,title:t.title||'',domain:new URL(t.url).hostname,active:t.active,...(asleep(t)?{sleeping:true}:{})}))}))};
     }
     if(action==='open'){

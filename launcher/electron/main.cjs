@@ -1498,7 +1498,7 @@ async function start() {
           });
           return response.response === 0;
         },
-        audit: ({ action, reason, code, consecutiveFailures,op,nativeCode }) => {
+        audit: ({ action, reason, code, consecutiveFailures,op,nativeCode,outcome,stage }) => {
           if(action==='auto_suspended')logger.warn('pc_control.auto_suspended',{reason,code,consecutiveFailures,op,nativeCode});
           else if(action==='expired')logger.info('pc_control.grant_expired',{reason:'expired'});
           else if(action==='invalid_clock')logger.warn('pc_control.auto_suspended',{reason:'invalid_clock',code:'pc_access_denied',consecutiveFailures:0});
@@ -1507,6 +1507,8 @@ async function start() {
           else if(action==='full_access_disabled')logger.info('pc_control.full_access_disabled',{});
           else if(action==='full_access_recovery_failed')logger.warn('pc_control.full_access_recovery_failed',{code,op,nativeCode});
           else if(action==='full_access_config_retry')logger.warn('pc_control.full_access_config_retry',{code});
+          else if(action==='auto_resume_auto_arm')logger.info('pc_control.auto_resume_auto_arm',{outcome,reason});
+          else if(action==='auto_resume_delivery')logger.info('pc_control.auto_resume_delivery',{outcome,stage});
           else logger.info('pc_control.local_consent',{action});
         },
       });

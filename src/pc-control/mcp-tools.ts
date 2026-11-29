@@ -4,10 +4,10 @@ import * as z from 'zod/v4';
 import {PcAccessDeniedError,PcAuthorizer,jobOwner} from './authorization';
 import {PcOperationError} from './errors';
 import {applyPcPatch,createPcDirectory,createPcFile,listPcFiles,readPcFile,withPcUploadFiles} from './files';
-import {createPcJobManager,createPcJobResources,inferPcCommandSpecs,type PcJobKind,type PcJobManagerOptions} from './jobs';
+import {createPcJobManager,createPcJobResources,inferPcCommandSpecs,pcJobResourceOptionsFromEnv,type PcJobKind,type PcJobManagerOptions} from './jobs';
 import {inferPcDeveloperTasks} from './developer-tasks';
 import {resolveAllowedPath} from './paths';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {createPcWindowsController,pcWindowsHelperStatus,invokePackagedWindowsHelper,PC_DESKTOP_KEYS,type PcDesktopInput,type PcWindowsHelper} from './windows';
 import {createPcAdbController,resolveTrustedAdbPath,type PcAdbInput,type PcAdbRun} from './adb';
 import {createPcApplicationLauncher,type PcLaunchableApp} from './launch';
@@ -42,7 +42,7 @@ export interface PcHost {
   chrome?(action:string,args:Record<string,unknown>):Promise<any>;
   codexTasks?:Pick<CodexTaskManager,'start'|'wait'|'list'|'cancel'|'logs'>;
 }
-export function createLocalPcHost(authorizer:PcAuthorizer,options:Pick<PcJobManagerOptions,'auditCommand'|'history'>&{
+export function createLocalPcHost(authorizer:PcAuthorizer,options:Pick<PcJobManagerOptions,'auditCommand'|'history'|'inspectProcess'>&{
   acquireLease:(operation:'job'|'terminal'|'desktop-input'|'adb',operationId:string)=>Promise<PcHostLease>;
   coordinationReady?:()=>boolean;jobTimeoutMs?:number;terminalTimeoutMs?:number;runnerDirectory?:string;
   windowsHelper?:PcWindowsHelper;isInteractive?:()=>Promise<boolean>;
@@ -54,7 +54,7 @@ export function createLocalPcHost(authorizer:PcAuthorizer,options:Pick<PcJobMana
   chromeAction?:(action:string,args:Record<string,unknown>,signal:AbortSignal)=>Promise<any>;
   codexTasks?:CodexTaskManager;
 }):PcHost{
-  const resources=createPcJobResources();type Manager=ReturnType<typeof createPcJobManager>;
+  const resources=createPcJobResources(pcJobResourceOptionsFromEnv());type Manager=ReturnType<typeof createPcJobManager>;
   const managers=new Map<string,{manager:Manager;tasks:string[]}>(),owners=new Map<string,Manager>();let activeGrant:string|undefined;
   const retired=new Set<Promise<void>>();let cleanupFailed=false;
   const actions=new Set<AbortController>();
@@ -110,7 +110,7 @@ export function createLocalPcHost(authorizer:PcAuthorizer,options:Pick<PcJobMana
     if(managers.size>=16)throw new PcAccessDeniedError();
     const specs=inferPcDeveloperTasks(canonical),manager=createPcJobManager({projectRoot:canonical,profileId:authorizer.profileId,
       commandSpecs:{...inferPcCommandSpecs(canonical),...specs},resources,acquireLease:options.acquireLease,auditCommand:options.auditCommand,
-      jobTimeoutMs:options.jobTimeoutMs,terminalTimeoutMs:options.terminalTimeoutMs,history:options.history});
+      jobTimeoutMs:options.jobTimeoutMs,terminalTimeoutMs:options.terminalTimeoutMs,history:options.history,inspectProcess:options.inspectProcess});
     const entry={manager,tasks:Object.keys(specs).sort()};managers.set(canonical,entry);return entry;
   }
   function job(id:string){const grant=authorizer.assert('jobs');const manager=owners.get(id);if(!manager||jobOwner(grant)!==activeGrant)throw new PcAccessDeniedError();return manager;}
@@ -144,7 +144,16 @@ export function createLocalPcHost(authorizer:PcAuthorizer,options:Pick<PcJobMana
     cancelJob:async id=>{await job(id).cancelPcJob(id,authorizer);return {cancelled:true};},
     revokeActiveJobs:async()=>{await Promise.all([retire(),options.codexTasks?.interrupt()]);await Promise.all([...retired]);},
     codexTasks:{
-      start:(input:CodexTaskInput)=>codexGuarded((manager,guard,grant)=>manager.start({...input,projectRoot:resolveAllowedPath(input.projectRoot,grant.roots,{fullAccess:grant.fullAccess})},guard)),
+      start:(input:CodexTaskInput)=>codexGuarded((manager,guard,grant)=>{
+        const projectRoot=resolveAllowedPath(input.projectRoot,grant.roots,{fullAccess:grant.fullAccess});
+        return manager.start({...input,projectRoot},guard,()=>{
+          let current;
+          try{current=codexGrant();}catch(error){if(error instanceof PcAccessDeniedError)return false;throw error;}
+          // The signed channel keeps the same lineage only while the approved scope is the same.
+          if(jobOwner(current)!==jobOwner(grant))throw new PcAccessDeniedError();
+          return true;
+        });
+      }),
       wait:(id,seconds)=>codexGuarded(manager=>manager.wait(id,seconds)),
       list:()=>{codexGrant();return options.codexTasks!.list();},
       cancel:id=>codexGuarded(manager=>manager.cancel(id)),
@@ -262,18 +271,29 @@ export function registerPcTools(server:McpServer,deps:{authorizer:PcAuthorizer;h
   server.registerTool('pc_start_job',{title:'Start configured project job',description:'Project scripts run with the Windows account permissions; the project is not a sandbox.',inputSchema:z.object({kind:z.enum(['typecheck','unit-tests','android-build','playback-smoke']),projectRoot:p,timeoutSeconds:z.number().int().min(1).max(600).optional()}).strict(),annotations:write},({kind,projectRoot,timeoutSeconds})=>run(()=>{a.assert('jobs');return h.startJob(kind,projectRoot,timeoutSeconds);},false,'pc_start_job'));
   server.registerTool('pc_list_project_tasks',{title:'List locally selected development tasks',inputSchema:z.object({projectRoot:p}).strict(),annotations:readOnly},({projectRoot})=>run(()=>{a.assert('jobs');return h.listProjectTasks(projectRoot);},false,'pc_list_project_tasks'));
   server.registerTool('pc_start_project_task',{title:'Start one configured development task',inputSchema:z.object({projectRoot:p,taskId:z.string().min(4).max(120).regex(/^(?:script:[a-zA-Z0-9:._-]+|android:[a-zA-Z]+|git:[a-z-]+)$/)}).strict(),annotations:write},({projectRoot,taskId})=>run(()=>{a.assert('jobs');return h.startProjectTask(projectRoot,taskId);},false,'pc_start_project_task'));
-  server.registerTool('pc_start_terminal',{title:'Run explicitly approved Windows terminal',description:'Requires jobs AND terminal.exec. Runs with your Windows account permissions, outside project boundaries. Use inline PowerShell commands instead of .ps1 script files. pc_terminal_busy means wait for completion.',inputSchema:z.object({projectRoot:p,command:z.string().min(1).max(2048).refine(v=>!v.includes('\0')),purpose:z.string().min(3).max(4096),timeoutSeconds:z.number().int().min(1).max(600).optional()}).strict(),annotations:{...write,openWorldHint:true}},({projectRoot,command,purpose,timeoutSeconds})=>run(()=>{a.assert('jobs');a.assert('terminal.exec');return h.startTerminal(projectRoot,command,purpose,timeoutSeconds);},false,'pc_start_terminal'));
+  server.registerTool('pc_start_terminal',{title:'Run explicitly approved Windows terminal',description:'Requires jobs AND terminal.exec. Runs with your Windows account permissions, outside project boundaries. Use inline PowerShell commands instead of .ps1 script files. Under full access several terminals run in parallel (8 by default); when every slot is busy this call waits in a short queue (45 s by default) for one to free. pc_terminal_busy means no slot freed in time and the command did not start: the task is not blocked, so wait 30-60 s and repeat the same call, combining short commands into one call.',inputSchema:z.object({projectRoot:p,command:z.string().min(1).max(2048).refine(v=>!v.includes('\0')),purpose:z.string().min(3).max(4096),timeoutSeconds:z.number().int().min(1).max(600).optional()}).strict(),annotations:{...write,openWorldHint:true}},({projectRoot,command,purpose,timeoutSeconds})=>run(()=>{a.assert('jobs');a.assert('terminal.exec');return h.startTerminal(projectRoot,command,purpose,timeoutSeconds);},false,'pc_start_terminal'));
   server.registerTool('pc_list_jobs',{title:'List recent owned jobs',description:'Newest 20 jobs for the current profile and grant; no raw commands.',inputSchema:z.object({}).strict(),annotations:readOnly},()=>run(()=>{a.assert('jobs');if(!h.listJobs)throw new PcAccessDeniedError();return h.listJobs();},false,'pc_list_jobs'));
   if(process.platform==='win32'&&a.profileId==='pc2-normal'){
     const tasks=()=>{a.assert('codex.tasks');a.assert('jobs');if(!h.codexTasks)throw new PcAccessDeniedError();return h.codexTasks;};
     const taskId=z.string().uuid();
-    server.registerTool('pc_codex_task_start',{title:'Start a Codex task',description:'Requires codex.tasks and jobs. Runs one local task using ChatGPT Web models and the approved project root.',inputSchema:z.object({
+    server.registerTool('pc_codex_task_start',{title:'Start a Codex task',description:'Requires codex.tasks and jobs. Runs one local task using ChatGPT Web models and the approved project root. Only the user may approve or deny the local confirmation. Never click Başlat/Reddet with any tool or write an approval response file. For Auto Resume, after the task starts, show FENO_GOREV <returned taskId> on its own line of the starting acknowledgment so Feno can verify the chat. Keep the result report separate.',inputSchema:z.object({
       projectRoot:p,title:z.string().min(1).max(80).refine(v=>!!v.trim()&&!v.includes('\0')),
       prompt:z.string().min(1).max(65536).refine(v=>!!v.trim()&&!v.includes('\0')&&Buffer.byteLength(v)<=65536),
       effort:z.enum(['high','medium','light']).default('high'),maxSubagents:z.number().int().min(0).max(4).default(3),
       timeoutMinutes:z.number().int().min(1).max(240).default(60),
-    }).strict(),annotations:{...write,openWorldHint:true}},args=>run(()=>tasks().start(args),false,'pc_codex_task_start'));
-    server.registerTool('pc_codex_task_wait',{title:'Wait for a Codex task',description:'Waits at most 50 seconds. A running task is not a failed task; call again for its result.',inputSchema:z.object({taskId,waitSeconds:z.number().int().min(1).max(50).default(45)}).strict(),annotations:readOnly},
+    }).strict(),annotations:{...write,openWorldHint:true}},(args,extra)=>{
+      // The host's opaque session metadata is correlation only. The launcher owns delivery consent and the URL.
+      const session=extra._meta?.['openai/session'];
+      const sourceSession=typeof session==='string'&&session.length>0&&session.length<=512&&!/[\x00-\x20\x7f]/.test(session)
+        ?createHash('sha256').update(session).digest('hex'):undefined;
+      return run(async()=>{
+        const started=await tasks().start({...args,sourceSession});
+        // The chat may hold an older copy of this tool's description; the result always reaches it.
+        return typeof started?.taskId==='string'&&started.state==='running'?{...started,chatReceipt:'FENO_GOREV '+started.taskId,
+          chatReceiptNote:'Write chatReceipt on its own line in your reply now. Feno uses it to find this chat and post a message here when the task ends; then call pc_codex_task_wait for the result.'}:started;
+      },false,'pc_codex_task_start');
+    });
+    server.registerTool('pc_codex_task_wait',{title:'Wait for a Codex task',description:'Waits at most 50 seconds. A running task is not a failed task; call again for its result. attempts counts same-session resumes. pc_codex_task_incomplete means the final message did not confirm completion. pc_codex_connection_lost means the connection could not be recovered. Failed tasks return the last available finalMessage and incompleteReason when present.',inputSchema:z.object({taskId,waitSeconds:z.number().int().min(1).max(50).default(45)}).strict(),annotations:readOnly},
       args=>run(()=>tasks().wait(args.taskId,args.waitSeconds),false,'pc_codex_task_wait'));
     server.registerTool('pc_codex_task_list',{title:'List recent Codex tasks',description:'Returns the newest 20 task summaries, without their prompts.',inputSchema:z.object({}).strict(),annotations:readOnly},
       ()=>run(async()=>tasks().list(),false,'pc_codex_task_list'));

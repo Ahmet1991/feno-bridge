@@ -214,3 +214,64 @@ test("a conversation whose only response was stopped during agent activity is st
     "before_turn",
   )).resolves.toBe("/c/6abc309d-db8c-83eb-b94e-161ee410b9bb");
 });
+
+type RetainedCheck = (
+  page: unknown, turn: unknown, moment: string, expectedPath?: string,
+  afterReload?: { renderWaitMs: number; signal?: AbortSignal },
+) => Promise<string>;
+const retainedCheck = (ChatGptBrowserWorker.prototype as unknown as { assertRetainedConversation: RetainedCheck })
+  .assertRetainedConversation;
+const conversationPath = "/c/6abc309d-db8c-83eb-b94e-161ee410b9bb";
+
+test("a reloaded conversation is given time to draw its messages before recovery calls it lost (28.11)", async () => {
+  // 27-28.11: 7 of 8 pre-send recoveries reloaded the saved chat, found its composer and counted
+  // its messages once, before ChatGPT had drawn them. The page was still on the same /c/<id>.
+  const counts = [0, 0, 0, 2];
+  let reads = 0;
+  const page = {
+    url: () => `https://chatgpt.com${conversationPath}`,
+    locator: () => ({ count: async () => { reads += 1; return counts.shift() ?? 2; } }),
+  };
+  await expect(retainedCheck.call(
+    Object.create(ChatGptBrowserWorker.prototype), page, { traceId: "abc123def456" }, "before_submission",
+    conversationPath, { renderWaitMs: 5_000 },
+  )).resolves.toBe(conversationPath);
+  expect(reads).toBe(4);
+});
+
+test("a reload that never draws the conversation, or leaves it, still fails as lost", async () => {
+  const empty = {
+    url: () => `https://chatgpt.com${conversationPath}`,
+    locator: () => ({ count: async () => 0 }),
+  };
+  const startedAt = Date.now();
+  await expect(retainedCheck.call(
+    Object.create(ChatGptBrowserWorker.prototype), empty, { traceId: "abc123def456" }, "before_submission",
+    conversationPath, { renderWaitMs: 1_200 },
+  )).rejects.toThrow("no longer on its page");
+  expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_000);
+
+  // A page that left its conversation is not waited on.
+  let reads = 0;
+  const moved = {
+    url: () => "https://chatgpt.com/",
+    locator: () => ({ count: async () => { reads += 1; return 0; } }),
+  };
+  await expect(retainedCheck.call(
+    Object.create(ChatGptBrowserWorker.prototype), moved, { traceId: "abc123def456" }, "before_submission",
+    conversationPath, { renderWaitMs: 30_000 },
+  )).rejects.toThrow("no longer on its page");
+  expect(reads).toBe(1);
+
+  // Without a reload the check still reads once.
+  reads = 0;
+  const stillEmpty = {
+    url: () => `https://chatgpt.com${conversationPath}`,
+    locator: () => ({ count: async () => { reads += 1; return 0; } }),
+  };
+  await expect(retainedCheck.call(
+    Object.create(ChatGptBrowserWorker.prototype), stillEmpty, { traceId: "abc123def456" }, "before_submission",
+    conversationPath,
+  )).rejects.toThrow("no longer on its page");
+  expect(reads).toBe(1);
+});

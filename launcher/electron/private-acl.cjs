@@ -102,6 +102,17 @@ function createPrivateFileAccess(userSid,options={}) {
     assertPrivatePath:(p,o)=>assertPrivatePath(p,userSid,{...o,...options}),
     writePrivateAtomic:(p,b)=>writePrivateAtomic(p,b,userSid,options),
     readPrivateFile:(p,n)=>readPrivateFile(p,userSid,n,options),
+    readPrivateFiles(paths,maxBytes){
+      if(!Number.isSafeInteger(maxBytes)||maxBytes<0||maxBytes>16384)throw deny();
+      const result=[];
+      for(let offset=0;offset<paths.length;offset+=64){
+        const batch=paths.slice(offset,offset+64);
+        const {data}=native({action:'read-many',paths:batch,userSid,maxBytes},options);
+        if(!Array.isArray(data)||data.length!==batch.length||data.some(value=>value!==null&&typeof value!=='string'))throw deny();
+        result.push(...data.map(value=>value===null?null:Buffer.from(value,'base64')));
+      }
+      return result;
+    },
     readPrivateFileAsync:async(p,n)=>{
       if(!Number.isSafeInteger(n)||n<0||n>MAX_BYTES)throw deny();
       const value=await nativeAsync({action:'read',path:p,userSid,maxBytes:n},options);

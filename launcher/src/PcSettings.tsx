@@ -27,6 +27,9 @@ export function PcSettings({api,platform,initialStatus=null}:{api:LauncherApi|un
   }
   const needsApps=selected.some(permission=>['screen.read','desktop.input','apps.launch'].includes(permission));
   const taskEnabled=status?.profileId==='pc2-normal'&&status.pcCodexTasks===true;
+  const allowAllVisible=platform==='win32'&&status?.profileId==='pc2-normal'&&status.allowAllSupported===true;
+  const allAllowed=allowAllVisible&&status.fullAccess===true&&status.chrome?.enabled===true&&taskEnabled&&status.pcCodexTasksAutoResume!==false&&status.pcCodexTasksConfirm!==true;
+  const Advanced=allAllowed?'details':'div';
   const visiblePermissions:PcCorePermission[]=taskEnabled?[...permissions,'codex.tasks']:permissions;
   const effectiveSelected=selected.filter(p=>p!=='codex.tasks'||taskEnabled);
   const invalid=((effectiveSelected.includes('terminal.exec')||effectiveSelected.includes('codex.tasks'))&&!effectiveSelected.includes('jobs'))
@@ -35,6 +38,8 @@ export function PcSettings({api,platform,initialStatus=null}:{api:LauncherApi|un
     ||(selected.includes('apps.launch')&&!selectedApps.some(app=>status?.applicationCatalog?.some(item=>item.id===app&&item.launchable)));
   return <section className="settings-list" aria-label="Yerel PC erişimi">
     <h3>Yerel PC araçları</h3>
+    {allowAllVisible&&<label className="pc-settings-option"><input className="pc-settings-checkbox" type="checkbox" role="switch" checked={allAllowed} disabled={busy||!status.available||!status.chromeAvailable}
+      onChange={event=>{const enabled=event.target.checked;void action(async()=>{setStatus(await (enabled?api!.pcAllowAll():api!.pcDisableFullAccess()));});}}/> Her şeye izin ver</label>}
     <p role="status">{status?.enabled?'PC erişimi açık':'PC erişimi kapalı'}{status?.profileId?` · ${status.profileId}`:''}</p>
     <p>Terminal ve proje betikleri Windows hesabınızın yetkileriyle çalışır. Yerel izinler birbirinden bağımsızdır ve başlangıçta kapalıdır.</p>
     {status?.profileId==='pc2-normal'?<div aria-label="DEV koordinasyon durumu">
@@ -48,6 +53,7 @@ export function PcSettings({api,platform,initialStatus=null}:{api:LauncherApi|un
         {status.devRetired?'DEV emekliliğini geri al':'DEV emekliye ayrıldı olarak işaretle'}
       </button>
     </div>:null}
+    <Advanced>{allAllowed&&<summary>Ayrıntılı ayarlar</summary>}
     {platform==='win32'&&status?.profileId==='pc2-normal'?<div aria-label="Chrome uzantısı">
       <h3>Chrome uzantısı</h3>
       <p role="status">{status.chrome?.connected?'Bağlı':'Bağlı değil'} · Sürüm: {status.chrome?.version||'—'}</p>
@@ -58,16 +64,19 @@ export function PcSettings({api,platform,initialStatus=null}:{api:LauncherApi|un
       <button type="button" disabled={busy} onClick={()=>void action(async()=>{await api!.pcChromeExtensions();})}>Chrome uzantılar sayfasını aç</button>
       <ol><li>Chrome uzantılar sayfasını açın ve Geliştirici modu'nu etkinleştirin.</li><li>Paketlenmemiş öğe yükle düğmesine basıp Feno Bridge uzantı klasörünü seçin.</li><li>Bağlantıyı kontrol edin. Tam yetkide ilk bağlantıda erişim açılır; daha önce kapattıysanız bu ayar korunur.</li></ol>
     </div>:null}
-    {platform!=='win32'||!status?.available?<p>PC güvenlik altyapısı hazır değil. Erişim kapalı tutuluyor.</p>:null}
-    {status?.persistentRevocationPending?<p role="alert">Kalıcı iptal diske yazılamadı. Erişim kapalı. Depolama erişimini onarın.</p>:null}
-    {status?.lastAutoStop?<p role="alert">Son otomatik durdurma: {new Date(status.lastAutoStop.at).toLocaleString('tr-TR')} · {status.lastAutoStop.reason} ({status.lastAutoStop.code})</p>:null}
     {platform==='win32'&&status?.profileId==='pc2-normal'?<div aria-label="Sohbetten Codex görevi ayarları">
       <label className="pc-settings-option"><input className="pc-settings-checkbox" type="checkbox" role="switch" checked={taskEnabled} disabled={busy||!status.available}
         onChange={event=>{const enabled=event.target.checked;void action(async()=>{setStatus(await api!.pcCodexTaskFlag('pcCodexTasks',enabled));if(!enabled)setSelected(previous=>previous.filter(p=>p!=='codex.tasks'));});}}/> Sohbetten Codex görevi</label>
       <p>ChatGPT sohbeti bilgisayarda Codex görevi başlatabilir; ChatGPT kotanızı ve en çok 5 Feno sekmesini kullanır.</p>
       <label className="pc-settings-option"><input className="pc-settings-checkbox" type="checkbox" role="switch" checked={status.pcCodexTasksConfirm===true} disabled={busy||!status.available||!taskEnabled}
         onChange={event=>{const enabled=event.target.checked;void action(async()=>{setStatus(await api!.pcCodexTaskFlag('pcCodexTasksConfirm',enabled));});}}/> Her görevde sor</label>
+      <label className="pc-settings-option"><input className="pc-settings-checkbox" type="checkbox" role="switch" checked={status.pcCodexTasksAutoResume!==false} disabled={busy||!status.available||!taskEnabled}
+        onChange={event=>{const enabled=event.target.checked;void action(async()=>{setStatus(await api!.pcCodexTaskFlag('pcCodexTasksAutoResume',enabled));});}}/> Görev bitince sonucu başlatan sohbete otomatik bildir</label>
     </div>:null}
+    </Advanced>
+    {platform!=='win32'||!status?.available?<p>PC güvenlik altyapısı hazır değil. Erişim kapalı tutuluyor.</p>:null}
+    {status?.persistentRevocationPending?<p role="alert">Kalıcı iptal diske yazılamadı. Erişim kapalı. Depolama erişimini onarın.</p>:null}
+    {status?.lastAutoStop?<p role="alert">Son otomatik durdurma: {new Date(status.lastAutoStop.at).toLocaleString('tr-TR')} · {status.lastAutoStop.reason} ({status.lastAutoStop.code})</p>:null}
     {status?.fullAccess?<div aria-label="Tam yetki modu">
       <p role="status"><strong>Tam yetki AÇIK</strong> · tüm yerel sabit sürücüler ve uygulamalar · süresiz</p>
       <button type="button" disabled={busy||!status.available}

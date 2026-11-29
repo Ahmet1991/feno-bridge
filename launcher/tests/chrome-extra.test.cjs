@@ -129,3 +129,19 @@ test('a tab Chrome put to sleep reports pc_chrome_tab_sleeping and can still be 
     chrome.scripting.executeScript=inject;
   }finally{await engine.disconnect();}
 });
+test('tabs lists a chat open in an installed Chrome app window (28.11)',async()=>{
+  // ChatGPT installed as a Chrome app runs in an 'app' window; Auto Resume could not find that chat.
+  const {engine,chrome,tabs}=await fixture();const requested=[];
+  chrome.windows={getAll:async options=>{requested.push(options);return [
+    {id:1,focused:false,type:'normal',tabs:[...tabs.values()]},
+    {id:7,focused:true,type:'app',tabs:[{id:70,title:'Proje Durumu Özeti',url:'https://chatgpt.com/g/g-p-1/c/6b06d8fb-671c-83eb-ab6c-57d9144a84e1',active:true}]},
+  ].filter(w=>!options?.windowTypes||options.windowTypes.includes(w.type));}};
+  try{
+    const listed=(await engine.run('tabs',{})).windows;
+    assert.ok(requested[0].windowTypes.includes('app'));
+    assert.ok(requested[0].windowTypes.includes('normal'));
+    assert.ok(!requested[0].windowTypes.includes('devtools'));
+    assert.deepEqual(listed.find(w=>w.windowId===7).tabs.map(t=>({tabId:t.tabId,domain:t.domain})),[{tabId:70,domain:'chatgpt.com'}]);
+    assert.ok(listed.some(w=>w.windowId===1));
+  }finally{await engine.disconnect();}
+});

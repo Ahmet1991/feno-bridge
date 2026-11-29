@@ -58,6 +58,126 @@ test('PC IPC rejects another renderer and a same-origin subframe before any appr
   assert.equal(approved,0);
 });
 
+test('heartbeat auto arm requires a unique evidenced chat, respects settings and preserves pending bindings',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64);
+  const url='https://chatgpt.com/c/22222222-3333-4444-8555-666666666666',other='https://chatgpt.com/c/33333333-4444-4555-8666-777777777777';
+  let tabs=[],remembered,enabled=true,prior=null,now=10;const calls=[],events=[];
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>enabled,authorized:()=>true,clock:()=>now,audit:e=>events.push(e),
+    resume:{status:()=>prior,rememberedConversation:()=>remembered,arm:args=>calls.push(args)},
+    command:async(action,args)=>action==='tabs'?{ok:true,data:{windows:[{tabs:tabs.map((t,i)=>({tabId:i+1,domain:'chatgpt.com',sleeping:t.sleeping}))}]}}:{ok:true,data:{json:JSON.stringify(tabs[args.tabId-1])}}});
+  tabs=[{url,busy:true,receipt:true},{url:other,busy:true,receipt:true}];await poll();assert.equal(calls.length,0);assert.equal(events.at(-1).reason,'ambiguous_chat');
+  tabs=[{url,busy:false}];await poll();assert.equal(calls.length,0);
+  tabs=[{url,busy:false,receipt:true},{url:other,busy:true}];enabled=false;await poll();assert.equal(calls.length,0);
+  enabled=true;prior={taskId:'other',delivery:'pending',expired:false};await poll();assert.equal(calls.length,0);
+  prior=null;await poll();assert.deepEqual(calls.pop(),{taskId,tabId:1,url,confirmed:true,followConversation:false,automatic:true,allowEnded:true});
+  tabs=[{url,busy:false},{url:other,busy:true}];remembered=url;await poll();assert.equal(calls.pop().url,url);
+  // After the first 90 s the chat is still looked for while the task runs, at most every 15 s.
+  tabs=[{url,busy:false,receipt:true}];remembered=undefined;
+  now=90001;await poll();assert.equal(calls.pop()?.url,url);
+  prior={taskId:'other',delivery:'delivered',expired:false};now=100000;await poll();assert.equal(calls.length,0);
+  now=105001;await poll();assert.equal(calls.pop()?.url,url);
+  now=3600000;await poll();assert.equal(calls.pop()?.url,url);
+});
+test('a task that ended before its chat was found is still armed from the remembered chat',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64);
+  const url='https://chatgpt.com/c/22222222-3333-4444-8555-666666666666';
+  const calls=[];let ended=[{taskId,sourceSession,startedAt:1,state:'failed'}];
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[],endedTasks:()=>ended,enabled:()=>true,authorized:()=>true,clock:()=>60000,
+    resume:{status:()=>null,rememberedConversation:()=>url,arm:args=>calls.push(args)},
+    command:async(action)=>action==='tabs'?{ok:true,data:{windows:[{tabs:[{tabId:4,domain:'chatgpt.com'}]}]}}:{ok:true,data:{json:JSON.stringify({url,busy:false})}}});
+  await poll();
+  assert.deepEqual(calls.pop(),{taskId,tabId:4,url,confirmed:true,followConversation:false,automatic:true,allowEnded:true});
+  ended=[];await poll();assert.equal(calls.length,0);
+});
+test('automatic setup records a target read failure and retries the remembered chat despite another broken tab',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64);
+  const url='https://chatgpt.com/c/22222222-3333-4444-8555-666666666666';
+  const wrongUrl='https://chatgpt.com/c/33333333-4444-4555-8666-777777777777';
+  const events=[],bindings=[];
+  let sourceReady=false;
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],
+    enabled:()=>true,authorized:()=>true,clock:()=>50,audit:e=>events.push(e),
+    resume:{status:()=>bindings.length?{taskId,delivery:'pending'}:null,rememberedConversation:()=>url,arm:binding=>bindings.push(binding)},
+    command:async(action,args)=>{
+      if(action==='tabs')return {ok:true,data:{windows:[{tabs:[1,2,3].map(tabId=>({tabId,domain:'chatgpt.com'}))}]}};
+      if(args.tabId===2)throw Error('unrelated tab disconnected');
+      if(args.tabId===1&&!sourceReady)return {ok:false};
+      return {ok:true,data:{json:JSON.stringify(args.tabId===1?{url,busy:false}:{url:wrongUrl,busy:true})}};
+    }});
+  await poll();assert.equal(bindings.length,0);
+  assert.deepEqual(events.at(-1),{action:'auto_resume_auto_arm',outcome:'skipped',reason:'tab_state_unknown'});
+  sourceReady=true;await poll();await poll();
+  assert.equal(bindings.length,1);assert.equal(bindings[0].url,url);assert.equal(bindings[0].tabId,1);
+  assert.deepEqual(events.at(-1),{action:'auto_resume_auto_arm',outcome:'armed'});
+});
+test('an exact task receipt beats a different actively generating chat',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64);
+  const url='https://chatgpt.com/c/22222222-3333-4444-8555-666666666666';
+  const wrong='https://chatgpt.com/c/33333333-4444-4555-8666-777777777777';
+  const bindings=[];
+  let receiptVisible=false;
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>true,
+    authorized:()=>true,clock:()=>50,resume:{status:()=>null,rememberedConversation:()=>undefined,arm:b=>bindings.push(b)},
+    command:async(action,args)=>{
+      if(action==='tabs')return {ok:true,data:{windows:[{tabs:[1,2].map(tabId=>({tabId,domain:'chatgpt.com'}))}]}};
+      return {ok:true,data:{json:JSON.stringify(args.tabId===1?{url,busy:false,receipt:receiptVisible}:{url:wrong,busy:true,receipt:false})}};
+    }});
+  await poll();assert.equal(bindings.length,0);
+  receiptVisible=true;await poll();assert.equal(bindings.length,1);assert.equal(bindings[0].url,url);
+});
+test('manual arm uses only the trusted launcher single-task dialog',async()=>{
+  const {registerPcIpc}=require('../electron/pc-service.cjs');const handlers=new Map(),calls=[];
+  const frame={url:'file:///trusted/index.html'},webContents={mainFrame:frame},window={webContents,isDestroyed:()=>false};
+  let response=0;
+  const service={autoResumeArm:args=>calls.push(args)};
+  registerPcIpc({register:(name,fn)=>handlers.set(name,fn),getMainWindow:()=>window,rendererNavigationAllowed:url=>url===frame.url,
+    getService:()=>service,dialog:{showMessageBox:async(win,options)=>{
+      assert.equal(win,window);assert.deepEqual(options.buttons,['İptal','İzin ver']);assert.equal(options.defaultId,0);return {response};
+    }}});
+  const arm=handlers.get('launcher:pc-auto-resume-arm'),event={sender:webContents,senderFrame:frame};
+  const taskId='11111111-2222-4333-8444-555555555555',url='https://chatgpt.com/c/22222222-3333-4444-8555-666666666666';
+  await assert.rejects(arm({...event,senderFrame:{url:frame.url}},taskId,url),/pc_access_denied/);
+  await assert.rejects(arm(event,taskId,url),/pc_access_denied/);
+  response=2;await assert.rejects(arm(event,taskId,url),/pc_access_denied/);
+  assert.equal(calls.length,0);
+  response=1;await arm(event,taskId,url);
+  assert.deepEqual(calls,[{taskId,url,confirmed:true}]);
+});
+
+windowsTest('allow all requires trusted local confirmation, enables config and full grant including Chrome and Codex',async()=>{
+  const {registerPcIpc,createPcLauncherService}=require('../electron/pc-service.cjs');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'pc-allow-all-'));
+  for(const name of ['home','ui'])fs.mkdirSync(path.join(root,name));
+  const profile={kind:'production',coreHome:path.join(root,'home'),userData:path.join(root,'ui')};
+  const configPath=path.join(profile.coreHome,'config.json');
+  const original={pcFullAccess:false,pcCodexTasks:false,pcCodexTasksAutoResume:false,pcCodexTasksConfirm:true};
+  fs.writeFileSync(configPath,JSON.stringify(original));
+  const service=createPcLauncherService({profile,bunPath,sharedDirectory:path.join(root,'coord'),confirmLocally:async()=>false,
+    listFixedDriveRoots:async()=>[path.parse(root).root],chromeOptions:{directory:path.join(root,'chrome'),version:'test'}});
+  const handlers=new Map(),frame={url:'file:///trusted/index.html'},webContents={mainFrame:frame},win={webContents,isDestroyed:()=>false};
+  let response=0,dialogs=0;
+  registerPcIpc({register:(name,fn)=>handlers.set(name,fn),getMainWindow:()=>win,rendererNavigationAllowed:url=>url===frame.url,getService:()=>service,
+    dialog:{showMessageBox:async(window,options)=>{dialogs++;assert.equal(window,win);assert.equal(options.defaultId,0);assert.deepEqual(options.buttons,['İptal','Evet, her şeye izin ver']);return {response};}}});
+  service.start();
+  try{
+    for(let i=0;i<100&&!service.status().chromeAvailable;i++)await new Promise(resolve=>setTimeout(resolve,20));
+    assert.equal(service.status().chromeAvailable,true);
+    const allow=handlers.get('launcher:pc-allow-all'),event={sender:webContents,senderFrame:frame};
+    await assert.rejects(allow({...event,senderFrame:{url:frame.url}}),/pc_access_denied/);assert.equal(dialogs,0);
+    await allow(event);assert.deepEqual(JSON.parse(fs.readFileSync(configPath,'utf8')),original);
+    assert.equal(service.status().fullAccess,false);assert.equal(service.status().chrome.enabled,false);
+    response=1;const result=await allow(event);
+    assert.deepEqual(JSON.parse(fs.readFileSync(configPath,'utf8')),{pcFullAccess:true,pcCodexTasks:true,pcCodexTasksAutoResume:true,pcCodexTasksConfirm:false});
+    assert.equal(result.fullAccess,true);assert.equal(result.chrome.enabled,true);
+    assert.ok(result.permissions.includes('codex.tasks'));assert.ok(result.permissions.includes('chrome.user'));
+    assert.equal(dialogs,2);
+  }finally{service.suspend();}
+});
+
 windowsTest('existing runtime parent ACL is not migrated when creating a new private profile directory',()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'pc-existing-runtime-'));
   const profile={kind:'production',coreHome:path.join(root,'home'),userData:path.join(root,'ui')};
@@ -107,4 +227,15 @@ test('retirement IPC is restricted to the trusted main frame; MCP has no retirem
   assert.equal(writes,0);
   await retire({sender:webContents,senderFrame:frame},true);
   assert.equal(writes,1);
+});
+test('auto arm accepts a project chat and treats the same chat in two tabs as one',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64);
+  const url='https://chatgpt.com/g/g-p-6b04a7d8ab50819196bb7a89f144ceba-proje-calismalari/c/6b06d8fb-671c-83eb-ab6c-57d9144a84e1';
+  const bindings=[],events=[];
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>true,authorized:()=>true,clock:()=>50,audit:e=>events.push(e),
+    resume:{status:()=>null,rememberedConversation:()=>undefined,arm:b=>bindings.push(b)},
+    command:async(action)=>action==='tabs'?{ok:true,data:{windows:[{tabs:[1,2].map(tabId=>({tabId,domain:'chatgpt.com'}))}]}}:{ok:true,data:{json:JSON.stringify({url,busy:false,receipt:true})}}});
+  await poll();assert.equal(bindings.length,1);assert.equal(bindings[0].url,url);assert.equal(bindings[0].tabId,1);
+  assert.deepEqual(events.at(-1),{action:'auto_resume_auto_arm',outcome:'armed'});
 });

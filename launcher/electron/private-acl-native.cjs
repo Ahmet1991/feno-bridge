@@ -330,6 +330,14 @@ function handleRequest(req){
   else if(req.action==='assert')assertPrivatePath(p,sid,{directory:req.directory===true});
   else if(req.action==='write')writePrivateAtomic(p,Buffer.from(req.data,'base64'),sid);
   else if(req.action==='read')return {ok:true,data:readPrivateFile(p,sid,req.maxBytes).toString('base64')};
+  else if(req.action==='read-many'){
+    assertUser(sid);
+    if(!Array.isArray(req.paths)||req.paths.length>64||!Number.isSafeInteger(req.maxBytes)||req.maxBytes<0||req.maxBytes>16384)throw deny();
+    const data=req.paths.map(target=>{
+      try{return readPrivateFile(target,sid,req.maxBytes).toString('base64');}catch{return null;}
+    });
+    return {ok:true,data};
+  }
   else if(req.action==='remove')removePrivateFile(p,sid);
   else if(req.action==='cleanup-temps')return {ok:true,removed:cleanupPrivateTemps(p,sid)};
   else if(req.action==='quarantine')return {ok:true,path:quarantinePrivateFile(p,sid)};
