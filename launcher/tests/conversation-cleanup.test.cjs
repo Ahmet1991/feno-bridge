@@ -180,7 +180,17 @@ test("a page script that never settles times out, so later sweeps still delete",
   cleanup.record(id(1));
   cleanup.record(id(2));
   const hung = { getURL: () => "https://chatgpt.com/", isDestroyed: () => false, executeJavaScript: () => new Promise(() => {}) };
-  assert.deepEqual(await cleanup.sweep(hung), { deleted: 0, failed: 2, timedOut: true });
+  // The launcher's timeout is unreferenced so a cleanup cannot keep Electron alive.
+  // This test has no Electron event loop, so give it its own bounded deadline.
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Conversation cleanup did not reach its timeout")), 2000);
+  });
+  try {
+    assert.deepEqual(await Promise.race([cleanup.sweep(hung), deadline]), { deleted: 0, failed: 2, timedOut: true });
+  } finally {
+    clearTimeout(timer);
+  }
   assert.deepEqual(cleanup.pendingIds(), [id(1), id(2)]);
   assert.ok(logged.some(([event, detail]) => event === "browser.owned_conversations_delete_failed" && detail.reason === "timeout"));
   // The outcome was unknown, so no attempt counted; a chat the page did delete reads 404 next time.
