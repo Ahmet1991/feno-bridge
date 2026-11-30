@@ -63,8 +63,13 @@ const AUTO_ARM_FAST_MS=90000,AUTO_ARM_SLOW_POLL_MS=15000;
 // A task can end before its chat is found (28.11: a tab bootstrap failure ended one in 45 s).
 // Keep looking for its chat a while after the end, so the failure still reaches the chat.
 const AUTO_ARM_ENDED_WINDOW_MS=10*60000;
+// A heavy Chrome took up to 6 s to list tabs (30.11), so the 10 s limit failed whole minutes at a time.
+const AUTO_ARM_TABS_TIMEOUT_S=25,AUTO_ARM_PROBE_TIMEOUT_S=10;
+// The remembered chat may not be open in Chrome at all (used from the ChatGPT app). Open it in a
+// background tab, at most once per task per this interval, so its notice still arrives.
+const AUTO_ARM_OPEN_INTERVAL_MS=5*60000;
 function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,authorized,resume,command,clock=Date.now,audit=()=>{}}){
-  let pending;const reasons=new Map(),probed=new Map();
+  let pending;const reasons=new Map(),probed=new Map(),opened=new Map();
   function candidates(){const live=activeTasks(),ids=new Set(live.map(t=>t.taskId));return [...live,...endedTasks().filter(t=>!ids.has(t.taskId))];}
   function report(taskId,reason){if(reasons.get(taskId)===reason)return;reasons.set(taskId,reason);try{audit({action:'auto_resume_auto_arm',outcome:'skipped',reason});}catch{}}
   async function poll(){
@@ -72,6 +77,7 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
     const tasks=candidates();
     for(const id of reasons.keys())if(!tasks.some(t=>t.taskId===id))reasons.delete(id);
     for(const id of probed.keys())if(!tasks.some(t=>t.taskId===id))probed.delete(id);
+    for(const id of opened.keys())if(!tasks.some(t=>t.taskId===id))opened.delete(id);
     for(const task of tasks){
       const now=clock();
       // Concurrent tasks each get their own binding; only this task's own binding stops a new one.
@@ -82,13 +88,13 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
       const guard=()=>enabled()&&authorized()&&candidates().some(t=>t.taskId===task.taskId);
       probed.set(task.taskId,now);
       try{
-        const tabs=await command('tabs',{timeoutSeconds:10},guard);
+        const tabs=await command('tabs',{timeoutSeconds:AUTO_ARM_TABS_TIMEOUT_S},guard);
         if(!tabs?.ok){report(task.taskId,'chrome_unavailable');continue;}
         const found=[];let unknown=false;
         for(const tab of (tabs.data.windows||[]).flatMap(w=>w.tabs||[]).filter(t=>t.domain==='chatgpt.com'&&!t.sleeping)){
           if(!guard())break;
           let reply;
-          try{reply=await command('js',{tabId:tab.tabId,code:chatProbeCode(task.sourceSession?task.taskId:undefined),timeoutSeconds:5,maxChars:1000},guard);}
+          try{reply=await command('js',{tabId:tab.tabId,code:chatProbeCode(task.sourceSession?task.taskId:undefined),timeoutSeconds:AUTO_ARM_PROBE_TIMEOUT_S,maxChars:1000},guard);}
           catch{unknown=true;continue;}
           if(!reply?.ok){unknown=true;continue;}
           let info;try{info=JSON.parse(reply.data.json);}catch{unknown=true;continue;}
@@ -111,6 +117,13 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
             try{if((await command('keep_awake',{tabId:tab.tabId,timeoutSeconds:10},guard))?.data?.woke===true)woke++;}catch{}
           }
           if(woke){probed.delete(task.taskId);report(task.taskId,'waking_chat');continue;}
+          // Every ChatGPT tab was read and none shows the remembered chat: open it in the background.
+          if(!unknown&&!sleeping.length&&now-(opened.get(task.taskId)??-Infinity)>=AUTO_ARM_OPEN_INTERVAL_MS&&guard()){
+            opened.set(task.taskId,now);
+            try{
+              if((await command('open',{url:remembered,timeoutSeconds:AUTO_ARM_TABS_TIMEOUT_S},guard))?.ok===true){probed.delete(task.taskId);report(task.taskId,'opening_chat');continue;}
+            }catch{}
+          }
         }
         if(unknown&&!candidates.length){report(task.taskId,'tab_state_unknown');continue;}
         if(candidates.length!==1){report(task.taskId,candidates.length?'ambiguous_chat':remembered?'remembered_chat_unavailable':'no_chat_evidence');continue;}

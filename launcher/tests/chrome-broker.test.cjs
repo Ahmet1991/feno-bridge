@@ -146,3 +146,23 @@ test('Auto Resume commands queue for their one slot instead of failing busy',asy
     assert.equal((await post('/command',{action:'keep_awake',args:{tabId:7}})).code,'pc_invalid_argument');
   }finally{b.close();fs.rmSync(directory,{recursive:true,force:true});}
 });
+test('Auto Resume may open only a ChatGPT conversation',async()=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'chrome-broker-open-'));
+  const files={ensurePrivateDirectory(){},readPrivateFile:p=>fs.readFileSync(p),writePrivateAtomic:(p,b)=>fs.writeFileSync(p,b),removePrivateFile:p=>fs.unlinkSync(p)};
+  const b=createChromeBroker({version:'5.1.19',directory,files,isAuthorized:()=>true,audit(){},clock:()=>1000});
+  try{
+    await b.start();
+    const {port,token}=JSON.parse(fs.readFileSync(path.join(directory,descriptorName),'utf8'));
+    const post=async(endpoint,body)=>(await fetch('http://127.0.0.1:'+port+endpoint,{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body)})).json();
+    const session=crypto.randomUUID(),poll=()=>post('/poll',{session,version:'5.1.19'});
+    await poll();
+    for(const url of ['https://evil.example/c/22222222-3333-4444-8555-666666666666','https://chatgpt.com/settings','http://chatgpt.com/c/22222222-3333-4444-8555-666666666666'])
+      assert.equal((await b.autoResumeCommand('open',{url},()=>true)).code,'pc_access_denied');
+    const url='https://chatgpt.com/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793-yigit-home-perde-hali/c/22222222-3333-4444-8555-666666666666';
+    const opening=b.autoResumeCommand('open',{url,timeoutSeconds:5},()=>true);
+    let c;for(let i=0;i<50;i++){c=await poll();if(c.type==='command')break;await new Promise(r=>setTimeout(r,10));}
+    assert.equal(c.action,'open');assert.equal(c.args.url,url);assert.equal(c.lane,'auto-resume');
+    await post('/result',{session,id:c.id,ok:true,data:{tabId:9,domain:'chatgpt.com'}});
+    assert.equal((await opening).data.tabId,9);
+  }finally{b.close();fs.rmSync(directory,{recursive:true,force:true});}
+});

@@ -172,7 +172,7 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
   async function recoverTab(bid,b){
     if(!current(bid,b))return null;
     try{
-      const result=await command('tabs',{timeoutSeconds:10},()=>current(bid,b));
+      const result=await command('tabs',{timeoutSeconds:25},()=>current(bid,b));
       if(result?.ok!==true)return null;
       const candidates=(result.data.windows||[]).flatMap(w=>w.tabs||[]).filter(t=>t.domain==='chatgpt.com'&&!t.sleeping);
       const matches=[];
