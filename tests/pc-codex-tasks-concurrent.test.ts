@@ -87,7 +87,9 @@ test('the same project folder cannot run two tasks, whatever its case or trailin
   try{
     const root=f.root('Akentek');
     await manager.start(f.input(root));
-    for(const same of [root,root.toUpperCase(),root+'\\',root.replace(/\\/g,'/')]){
+    // Windows paths are case-insensitive; elsewhere only the trailing separator names the same folder.
+    const variants=process.platform==='win32'?[root,root.toUpperCase(),root+'\\',root.replace(/\\/g,'/')]:[root,root+'/'];
+    for(const same of variants){
       await expect(manager.start(f.input(same))).rejects.toThrow('pc_codex_project_busy');
     }
     expect(f.launches).toHaveLength(1);
