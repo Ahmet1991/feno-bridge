@@ -13,6 +13,7 @@ function createChromeBroker({version,directory,files,isAuthorized,audit=()=>{},c
   const token=crypto.randomBytes(32).toString('hex'), descriptor=path.join(directory,descriptorName);
   let enabled=false, defaultPending=false, client, reloadVersion, closed=false;
   const pending=new Map();
+  let autoResumeQueue=Promise.resolve();
   const saved=path.join(directory,'enabled.json');
   const validClient=()=>client&&clock()-client.seen<TTL&&client.version===version;
   function finish(command,result) {
@@ -46,7 +47,7 @@ function createChromeBroker({version,directory,files,isAuthorized,audit=()=>{},c
     const code=gate();if(code)return error(code);
     if(!guardAllows(guard))return error('pc_access_denied');
     if(pending.has(lane))return error('pc_chrome_busy');
-    if(!['tabs','open','navigate','read','find','computer','click','type','close','go','form','upload','js','console','network'].includes(action)||!args||typeof args!=='object'||Array.isArray(args))return error('pc_invalid_argument');
+    if(!['tabs','open','navigate','read','find','computer','click','type','close','go','form','upload','js','console','network',...(lane==='auto-resume'?['keep_awake']:[])].includes(action)||!args||typeof args!=='object'||Array.isArray(args))return error('pc_invalid_argument');
     const timeout=Math.min(60,Math.max(1,Number(args.timeoutSeconds)||30))*1000;
     const result=await new Promise(resolve=>{
       const command={id:crypto.randomUUID(),action,args,guard,lane,resolve,sent:false,
@@ -121,9 +122,13 @@ function createChromeBroker({version,directory,files,isAuthorized,audit=()=>{},c
   return {
     status,setEnabled,
     // Launcher-internal only. Same authorization and native client, separate command slot.
+    // The delivery loop and the auto-armer share this one slot. A second command used to fail at
+    // once with pc_chrome_busy (30.11: read as "Chrome unavailable" and as a lost send), so they queue.
     autoResumeCommand(action,args,guard){
-      if(!['tabs','js'].includes(action)||typeof guard!=='function')return Promise.resolve(error('pc_access_denied'));
-      return submit(action,args,{guard,lane:'auto-resume'});
+      if(!['tabs','js','keep_awake'].includes(action)||typeof guard!=='function')return Promise.resolve(error('pc_access_denied'));
+      const run=autoResumeQueue.then(()=>guardAllows(guard)?submit(action,args,{guard,lane:'auto-resume'}):error('pc_access_denied'));
+      autoResumeQueue=run.catch(()=>{});
+      return run;
     },
     async start(){
       files.ensurePrivateDirectory(directory);

@@ -183,6 +183,14 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
           if(reply?.ok===true&&reply.data?.json==='true')matches.push(tab.tabId);
         }catch{/* An unreadable tab cannot provide an exact URL match. */}
       }
+      if(!matches.length&&current(bid,b)){
+        // The bound chat may be asleep (Memory Saver). Wake sleeping ChatGPT tabs for the next cycle.
+        const sleeping=(result.data.windows||[]).flatMap(w=>w.tabs||[]).filter(t=>t.domain==='chatgpt.com'&&t.sleeping).slice(0,4);
+        for(const tab of sleeping){
+          if(!current(bid,b))break;
+          try{await command('keep_awake',{tabId:tab.tabId,timeoutSeconds:10},()=>current(bid,b));}catch{}
+        }
+      }
       if(matches.length!==1||matches[0]===b.tabId||!current(bid,b))return null;
       const recovered={...b,tabId:matches[0]};
       save(bid,recovered);return recovered;

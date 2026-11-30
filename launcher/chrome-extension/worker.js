@@ -5,7 +5,7 @@ let port,retry,cleanup;
 const operations=new Map();
 const waiting=new Set(),running=new Set();
 const version=chrome.runtime.getManifest().version;
-const noBadgeActions=new Set(['computer','click','type','upload','js','console','network']);
+const noBadgeActions=new Set(['computer','click','type','upload','js','console','network','keep_awake']);
 
 function conflicts(a,b){
   if(a.lane===b.lane)return true;
