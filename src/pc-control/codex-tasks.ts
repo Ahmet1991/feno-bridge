@@ -18,6 +18,8 @@ export interface CodexTaskRecord {
   taskId:string;title:string;state:CodexTaskState;pid:number|null;
   startedAt:number;updatedAt:number;endedAt:number|null;subagentsStarted:number;
   pidStartedAt?:string;logFirstCursor?:number;error?:string;sessionId?:string;attempts?:number;sourceSession?:string;resultSeenAt?:number;timeoutMinutes?:number;
+  /** Absent on records written before concurrent tasks; such a record conflicts with every project. */
+  projectRoot?:string;
 }
 export interface CodexTaskInput {
   projectRoot:string;title:string;prompt:string;effort?:CodexTaskEffort;maxSubagents?:number;timeoutMinutes?:number;sourceSession?:string;
@@ -30,6 +32,13 @@ const MAX_CONNECTION_RESUMES=3,RECOVERY_POLL_MS=5000,RECOVERY_TIMEOUT_MS=280000;
 const COMPLETE_STATUS='FENO_DURUM: TAMAM',INCOMPLETE_STATUS='FENO_DURUM: EKSIK',WAIT_STATUS='FENO_DURUM: BEKLE';
 const TASK_WAIT_POLL_MS=30000;
 const STATE_WRITE_GRACE_MS=60000;
+// Two concurrent Feno routes ran cleanly together on 13.11; three or more were never measured.
+export const MAX_CONCURRENT_CODEX_TASKS=2;
+/** Windows paths compare case-insensitively; a trailing separator names the same folder. */
+function sameProjectRoot(a:string,b:string){
+  const norm=(p:string)=>p.replace(/\//g,'\\').replace(/\\+$/,'').toLowerCase();
+  return norm(a)===norm(b);
+}
 const CONNECTION_RESUME='Bağlantı koptu. Doğrulanan adımları ve sonucu belirsiz yan etkili işlemleri tekrarlamadan kaldığın yerden devam et.';
 const COMPLETION_RESUME='Görev bitmedi. Kaldığın yerden devam et ve eksikleri tamamla. İzin, kullanıcı kararı veya kapsam nedeniyle bitiremiyorsan sınırları koru ve eksik sonucu bildir.';
 // The resumed model only sees its own Feno task id in these texts. Without it, the 28.11 A15 task
@@ -157,6 +166,7 @@ type TaskOptions={
   spawn?:typeof spawnContainedWindowsProcess;clock?:()=>number;minuteMs?:number;heartbeatMs?:number;
   recoveryPollMs?:number;recoveryTimeoutMs?:number;taskWaitPollMs?:number;stateWriteGraceMs?:number;exitProbeMs?:number;
   confirmRequired?:()=>boolean;approvalTimeoutMs?:number;approvalPollMs?:number;
+  maxConcurrent?:number;
 };
 const {codexTaskDirectory,readRecord,records}=require('../../launcher/electron/pc-codex-task-files.cjs') as {
   codexTaskDirectory:(runtimeDirectory:string)=>string;
@@ -182,14 +192,18 @@ function validateInput(input:CodexTaskInput){
 }
 export function createCodexTaskManager(options:TaskOptions){
   const {files}=options,clock=options.clock??Date.now,folder=codexTaskDirectory(options.directory);
-  const lockPath=join(folder,'task.lock'),taskPath=(id:string,name:string)=>join(folder,id,name);
+  // task.lock serializes only the start decision; each task holds its own run.lock while it may run.
+  const startLockPath=join(folder,'task.lock'),taskPath=(id:string,name:string)=>join(folder,id,name);
+  const runLockPath=(id:string)=>taskPath(id,'run.lock');
+  const maxConcurrent=options.maxConcurrent??MAX_CONCURRENT_CODEX_TASKS;
   type Active={record:CodexTaskRecord;log:ReturnType<typeof createPcJobLog>;child?:PcContainedProcess;
     stop?:'cancelled'|'timed_out'|'interrupted';stopError?:string;done:Promise<void>;resolveDone:()=>void;
     stopped:Promise<void>;resolveStopped:()=>void;deadline:number;
     lock:{close():void};heartbeat?:ReturnType<typeof setInterval>;timeout?:ReturnType<typeof setTimeout>;
     unconfirmed?:{pid:number|null;startTime?:string;timer:ReturnType<typeof setInterval>}};
-  let active:Active|undefined;
-  let starting=false,interruptStart=false,startFinished:Promise<void>|undefined;
+  const active=new Map<string,Active>();
+  // A grant revocation bumps the generation; every start begun before it must abort.
+  let interruptGeneration=0;const startsInFlight=new Set<Promise<void>>();
   const save=(r:CodexTaskRecord)=>files.writePrivateAtomic(taskPath(r.taskId,'state.json'),Buffer.from(JSON.stringify(r)));
   const read=(id:string)=>readCodexTaskRecord(files,folder,id);
   function withResult<T>(path:string,readResult:(fd:number)=>T){
@@ -202,14 +216,27 @@ export function createCodexTaskManager(options:TaskOptions){
     files.ensurePrivateDirectory(folder);
     return records(files,folder).sort((a,b)=>b.startedAt-a.startedAt);
   }
+  function tryLock(path:string){
+    try{return options.acquireLock(path);}
+    catch(error){if((error as {code?:string}).code==='pc_resource_busy')return undefined;throw error;}
+  }
+  /** True while some manager (this one or another MCP instance) owns the task's run lock. */
+  function lockHeld(id:string){
+    if(active.has(id))return true;
+    const held=tryLock(runLockPath(id));
+    if(!held)return true;
+    held.close();return false;
+  }
   function recover(){
     for(const r of all()){
       if(running(r)){
+        // Another live manager owns this task; only its owner may repair or finish it.
+        if(lockHeld(r.taskId))continue;
         const process=r.pid===null?{state:'dead'}:files.inspectProcess(r.pid);
         if(process.state==='dead'||(process.state==='alive'&&r.pidStartedAt&&process.startTime&&r.pidStartedAt!==process.startTime)){
           const now=clock();save({...r,state:'interrupted',updatedAt:now,endedAt:now,error:'pc_codex_interrupted'});
         }
-      }else if(clock()-r.updatedAt>RETENTION_MS){
+      }else if(clock()-r.updatedAt>RETENTION_MS&&!(unconfirmed(r)&&lockHeld(r.taskId))){
         const directory=join(folder,r.taskId);
         files.assertPrivatePath(directory,{directory:true});
         // Only validated task directories under the protected runtime root are pruned.
@@ -217,13 +244,27 @@ export function createCodexTaskManager(options:TaskOptions){
       }
     }
   }
-  function lock(){
+  /** Concurrent starts wait briefly for the start decision instead of failing at once. */
+  async function startLock(){
     files.ensurePrivateDirectory(folder);
-    try{return options.acquireLock(lockPath);}
-    catch(error){if((error as {code?:string}).code==='pc_resource_busy')throw new PcOperationError('pc_codex_busy');throw error;}
+    for(let attempt=0;;attempt++){
+      const held=tryLock(startLockPath);
+      if(held)return held;
+      if(attempt>=50)throw new PcOperationError('pc_codex_busy');
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+  }
+  /** Tasks that occupy a slot: running, or not yet proven exited (their run lock is still held). */
+  // Only a task whose exit could not be observed keeps its run lock after it stops running.
+  function unconfirmed(r:CodexTaskRecord){return r.error==='pc_codex_exit_unconfirmed';}
+  function occupying(){return all().filter(r=>running(r)||(unconfirmed(r)&&lockHeld(r.taskId)));}
+  function assertCapacity(projectRoot:string){
+    const busy=occupying();
+    if(busy.some(r=>!r.projectRoot||sameProjectRoot(r.projectRoot,projectRoot)))throw new PcOperationError('pc_codex_project_busy');
+    if(busy.length>=maxConcurrent)throw new PcOperationError('pc_codex_busy');
   }
   // A second MCP instance must never repair a task currently owned by another instance.
-  try{const held=lock();try{recover();}finally{held.close();}}catch{/* Retried under the lock on start. */}
+  try{files.ensurePrivateDirectory(folder);const held=tryLock(startLockPath);if(held)try{recover();}finally{held.close();}}catch{/* Retried under the lock on start. */}
   function flush(a:Active){
     const snapshot=a.log.snapshot();
     files.writePrivateAtomic(taskPath(a.record.taskId,'log.txt'),Buffer.from(snapshot.lines.length?snapshot.lines.join('\n')+'\n':''));
@@ -273,7 +314,7 @@ export function createCodexTaskManager(options:TaskOptions){
     }
     if(!gone)return false;
     clearInterval(u.timer);a.unconfirmed=undefined;
-    a.lock.close();if(active===a)active=undefined;
+    a.lock.close();if(active.get(a.record.taskId)===a)active.delete(a.record.taskId);
     return true;
   }
   function finish(a:Active,state:CodexTaskState,error?:string,exitProven=true){
@@ -289,7 +330,7 @@ export function createCodexTaskManager(options:TaskOptions){
       // The observer already asked the job object to terminate; once the root process is gone (the
       // proof recover() accepts after a restart) the lock is released. Before 28.11 it never was,
       // and every later start returned pc_codex_busy until the bridge restarted.
-      if(exitProven){a.lock.close();if(active===a)active=undefined;}
+      if(exitProven){a.lock.close();if(active.get(a.record.taskId)===a)active.delete(a.record.taskId);}
       else if(!a.unconfirmed){
         const timer=setInterval(()=>{try{releaseIfExited(a);}catch{/* Keep the lock. */}},options.exitProbeMs??5000);
         (timer as {unref?:()=>void}).unref?.();
@@ -302,14 +343,13 @@ export function createCodexTaskManager(options:TaskOptions){
   async function start(input:CodexTaskInput,guard:()=>void=()=>{},canResume:()=>boolean=()=>{guard();return true;}){
     const config=validateInput(input);
     if(!statSync(input.projectRoot).isDirectory())throw new PcAccessDeniedError();
-    if(active?.unconfirmed)try{releaseIfExited(active);}catch{/* Still busy. */}
-    if(active||starting)throw new PcOperationError('pc_codex_busy');
-    starting=true;interruptStart=false;
-    let notify!:()=>void;startFinished=new Promise<void>(r=>{notify=r;});
-    let held:{close():void}|undefined;
+    for(const a of active.values())if(a.unconfirmed)try{releaseIfExited(a);}catch{/* Still busy. */}
+    const generation=interruptGeneration,interrupted=()=>interruptGeneration!==generation;
+    let notify!:()=>void;const startDone=new Promise<void>(r=>{notify=r;});startsInFlight.add(startDone);
+    let held:{close():void}|undefined,startHeld:{close():void}|undefined;
     try{
-      held=lock();recover();
-      if(all().some(running))throw new PcOperationError('pc_codex_busy');
+      // Fail fast before the slow preflight; the decision is repeated under the start lock.
+      assertCapacity(input.projectRoot);
       if(!await options.health())throw new PcOperationError('pc_codex_route_unavailable');
       const foundExecutable=options.executable();if(!foundExecutable)throw new PcOperationError('pc_codex_not_installed');
       const executable:CodexExecutable=foundExecutable;
@@ -317,23 +357,27 @@ export function createCodexTaskManager(options:TaskOptions){
       const maxSubagents=codexTaskTabBudget(config.maxSubagents,activeTabs);
       const catalog=filterCodexTaskCatalog(await options.catalog(executable));
       if(!catalog.models.some(row=>row.slug==='chatgpt-web/'+config.effort))throw new PcOperationError('pc_codex_route_unavailable');
-      guard();if(interruptStart)throw new PcAccessDeniedError();
+      guard();if(interrupted())throw new PcAccessDeniedError();
+      startHeld=await startLock();recover();assertCapacity(input.projectRoot);
       const taskId=randomUUID(),directory=join(folder,taskId),now=clock();
       files.ensurePrivateDirectory(directory);
+      held=tryLock(runLockPath(taskId));if(!held)throw new PcOperationError('pc_codex_busy');
       const write=(name:string,data:string)=>files.writePrivateAtomic(join(directory,name),Buffer.from(data));
       const deliveryGate=maxSubagents>0?'\nAlt ajan kullanılıyorsa gerçek terminal sonuçlarını bekle. Terminal durumunun completed olması tek başına teslimin eksiksiz olduğunu kanıtlamaz. İstenen çıktıları ve bağımsız denetimleri doğrula. Eksik teslimi yalnız izin, kapsam ve süre elveriyorsa aynı ajanla tamamlat; belirsiz yan etkili işlemleri tekrarlama, ajan sınırını aşma. Doğrulanamayan teslimi eksik olarak bildir. Kullanıcı dosya yazımını istemediyse dosya oluşturma.':'';
       write('gorev.md',NATIVE2_TASK_HEADING+'\nEn çok '+maxSubagents+' alt ajan kullan. Alt ajanlarda model belirtme.'+deliveryGate+'\n'+statusInstruction(taskId)+'\n\n'+input.prompt);
       write('models.json',JSON.stringify(catalog));write('log.txt','');write('son.md','');
       const record:CodexTaskRecord={taskId,title:input.title,state:'queued',pid:null,startedAt:now,updatedAt:now,endedAt:null,subagentsStarted:0,attempts:0,timeoutMinutes:config.timeoutMinutes,
-        ...(input.sourceSession?{sourceSession:input.sourceSession}:{})};
+        projectRoot:input.projectRoot,...(input.sourceSession?{sourceSession:input.sourceSession}:{})};
       save(record);
+      // The record and its run lock now claim the slot; other starts may decide.
+      startHeld.close();startHeld=undefined;
       try{
         if(options.confirmRequired?.()){
           const timeout=options.approvalTimeoutMs??120000,deadline=performance.now()+timeout;
           write('approval.request',JSON.stringify({taskId,title:input.title,projectRoot:input.projectRoot,maxSubagents,
             timeoutMinutes:config.timeoutMinutes,promptPreview:Array.from(input.prompt).slice(0,600).join(''),expiresAt:clock()+timeout}));
           let approved=false;
-          while(!interruptStart&&performance.now()<deadline){
+          while(!interrupted()&&performance.now()<deadline){
             guard();
             if(existsSync(taskPath(taskId,'cancel.request')))break;
             if(existsSync(taskPath(taskId,'approval.response'))){
@@ -342,13 +386,13 @@ export function createCodexTaskManager(options:TaskOptions){
             }
             await new Promise(resolve=>setTimeout(resolve,Math.min(options.approvalPollMs??500,Math.max(1,deadline-performance.now()))));
           }
-          if(!approved||interruptStart||performance.now()>=deadline)throw new PcOperationError('pc_codex_task_denied');
+          if(!approved||interrupted()||performance.now()>=deadline)throw new PcOperationError('pc_codex_task_denied');
         }
-        guard();if(interruptStart)throw new PcAccessDeniedError();
+        guard();if(interrupted())throw new PcAccessDeniedError();
         if(!await options.health())throw new PcOperationError('pc_codex_route_unavailable');
-        guard();if(interruptStart)throw new PcAccessDeniedError();
+        guard();if(interrupted())throw new PcAccessDeniedError();
       }catch(error){
-        const endedAt=clock();save({...record,state:interruptStart?'interrupted':'failed',updatedAt:endedAt,endedAt,error:error instanceof Error?error.message:'pc_codex_task_denied'});throw error;
+        const endedAt=clock();save({...record,state:interrupted()?'interrupted':'failed',updatedAt:endedAt,endedAt,error:error instanceof Error?error.message:'pc_codex_task_denied'});throw error;
       }
       let commandOptions:Parameters<typeof buildCodexTaskCommand>[1];
       try{
@@ -381,7 +425,7 @@ export function createCodexTaskManager(options:TaskOptions){
       const timeout=config.timeoutMinutes*(options.minuteMs??60000);
       const a:Active={record,log,lock:held,done:new Promise<void>(r=>{resolveDone=r;}),resolveDone,
         stopped:new Promise<void>(r=>{resolveStopped=r;}),resolveStopped,deadline:performance.now()+timeout};
-      active=a;held=undefined;
+      active.set(taskId,a);held=undefined;
 
       async function onExit(exitCode:number){
         a.child=undefined;
@@ -453,7 +497,7 @@ export function createCodexTaskManager(options:TaskOptions){
         if(sessionId)a.record.attempts=(a.record.attempts??0)+1;
         // Watch exit before state I/O, so an I/O error cannot orphan the contained process.
         void child.exited.then(({exitCode})=>onExit(exitCode),()=>finish(a,a.stop??'failed','pc_codex_exit_unconfirmed',false)).catch(()=>{
-          if(active===a&&!a.child)finish(a,a.stop??'interrupted','pc_codex_interrupted');
+          if(active.get(taskId)===a&&!a.child)finish(a,a.stop??'interrupted','pc_codex_interrupted');
         }).catch(()=>{});
         try{a.record.state='running';setPid(child.pid);flush(a);}
         catch(error){
@@ -485,11 +529,11 @@ export function createCodexTaskManager(options:TaskOptions){
         },Math.min(500,options.heartbeatMs??5000));
       }catch(error){requestStop(a,'interrupted');await a.done;throw error;}
       return {taskId,state:a.record.state,maxSubagents,activeTabs};
-    }finally{held?.close();starting=false;notify();}
+    }finally{held?.close();startHeld?.close();startsInFlight.delete(startDone);notify();}
   }
   function get(id:string){
     if(!UUID.test(id))throw new PcOperationError('pc_codex_task_not_found');
-    if(active?.record.taskId===id)return active.record;
+    const live=active.get(id);if(live)return live.record;
     try{return read(id);}catch{throw new PcOperationError('pc_codex_task_not_found');}
   }
   function finalMessage(id:string,allowPrevious:boolean){
@@ -518,7 +562,7 @@ export function createCodexTaskManager(options:TaskOptions){
     while(running(record)&&performance.now()<pollDeadline){
       const remaining=Math.max(0,pollDeadline-performance.now());
       let timer:ReturnType<typeof setTimeout>|undefined;
-      try{await Promise.race([new Promise<void>(resolve=>{timer=setTimeout(resolve,Math.min(remaining,1000));}),...(active?.record.taskId===id?[active.done]:[])]);}
+      try{await Promise.race([new Promise<void>(resolve=>{timer=setTimeout(resolve,Math.min(remaining,1000));}),...(active.has(id)?[active.get(id)!.done]:[])]);}
       finally{clearTimeout(timer);}
       record=get(id);
     }
@@ -545,7 +589,8 @@ export function createCodexTaskManager(options:TaskOptions){
   }
   async function cancel(id:string){
     const r=get(id);if(!running(r))return {state:r.state};
-    if(active?.record.taskId===id){const a=active;requestStop(a,'cancelled');await a.done;return {state:a.record.state};}
+    const owned=active.get(id);
+    if(owned){requestStop(owned,'cancelled');await owned.done;return {state:owned.record.state};}
     files.writePrivateAtomic(taskPath(id,'cancel.request'),Buffer.from('cancel'));
     // Another MCP instance owns the process. Report cancelled only after its exit proof.
     const deadline=performance.now()+10000;
@@ -553,15 +598,15 @@ export function createCodexTaskManager(options:TaskOptions){
     return {state:get(id).state};
   }
   async function interrupt(){
-    interruptStart=true;if(starting)await startFinished;
-    if(active){const a=active;requestStop(a,'interrupted','pc_codex_grant_revoked');await a.done;}
+    interruptGeneration++;await Promise.all([...startsInFlight]);
+    await Promise.all([...active.values()].map(a=>{requestStop(a,'interrupted','pc_codex_grant_revoked');return a.done;}));
   }
   return {start,wait,cancel,interrupt,list:()=>all().map(publicRecord).slice(0,20),
     activeCount:()=>all().filter(running).length,
     logs(id:string,cursor:number){
       if(!Number.isSafeInteger(cursor)||cursor<0)throw invalidPcArgument('cursor','range');
       const record=get(id);
-      if(active?.record.taskId===id)return active.log.page(cursor);
+      const live=active.get(id);if(live)return live.log.page(cursor);
       const content=files.readPrivateFile(taskPath(id,'log.txt'),LOG_BYTES).toString('utf8');
       const lines=content?content.slice(0,-1).split('\n'):[];
       return pagePcJobLog(lines,record.logFirstCursor??0,cursor);

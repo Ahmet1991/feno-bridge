@@ -26,8 +26,8 @@ function fixture(t){
   const instances=[];const make=()=>{const s=createAutoResume(options);instances.push(s);return s;};
   t.after(()=>{instances.forEach(s=>s.close());fs.rmSync(root,{recursive:true,force:true});});
   return {make,commands,arm:(s,followConversation=false)=>s.arm({taskId,tabId:7,url,confirmed:true,followConversation}),
-    binding:()=>JSON.parse(fs.readFileSync(path.join(directory,'binding.json'),'utf8')),
-    saveBinding:b=>fs.writeFileSync(path.join(directory,'binding.json'),JSON.stringify(b)),
+    binding:(id=taskId)=>JSON.parse(fs.readFileSync(path.join(directory,'bindings',id+'.json'),'utf8')),
+    saveBinding:(b,id=taskId)=>fs.writeFileSync(path.join(directory,'bindings',id+'.json'),JSON.stringify(b)),
     setSource:source=>{record={...record,sourceSession:source};fs.writeFileSync(taskPath,JSON.stringify(record));},
     addTask:(taskId,sourceSession,startedAt)=>{const target=path.join(taskDirectory,taskId,'state.json');fs.mkdirSync(path.dirname(target),{recursive:true});
       fs.writeFileSync(target,JSON.stringify({...record,taskId,sourceSession,state:'completed',startedAt,updatedAt:startedAt+1,endedAt:startedAt+1}));},
@@ -195,4 +195,96 @@ test('a chat inside a ChatGPT project keeps its project URL; other paths stay re
   assert.equal(conversation('https://chatgpt.com/c/'+id),'https://chatgpt.com/c/'+id);
   for(const bad of ['https://chatgpt.com/g/g-abc/c/'+id,'https://chatgpt.com/g/g-p-6b04a7d8ab50819196bb7a89f144ceba/project','https://chatgpt.com'+project+'/c/'+id+'?x=1',
     'https://chatgpt.com/x'+project+'/c/'+id,'https://evil.example'+project+'/c/'+id])assert.throws(()=>conversation(bad),/invalid_auto_resume_chat/);
+});
+
+// Concurrent Codex tasks: each task keeps its own binding and reports to its own chat.
+const otherTask='21111111-2222-4333-8444-555555555555',otherUrl='https://chatgpt.com/c/32222222-3333-4444-8555-666666666666';
+function concurrentFixture(t){
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'feno-auto-resume-multi-')),directory=path.join(root,'resume'),taskDirectory=path.join(root,'tasks');
+  const files={readPrivateFile:p=>fs.readFileSync(p),assertPrivatePath(){},ensurePrivateDirectory:p=>fs.mkdirSync(p,{recursive:true}),writePrivateAtomic:(p,v)=>{fs.writeFileSync(p+'.tmp',v);fs.renameSync(p+'.tmp',p);}};
+  const write=(id,patch)=>{const target=path.join(taskDirectory,id,'state.json');fs.mkdirSync(path.dirname(target),{recursive:true});
+    const prior=fs.existsSync(target)?JSON.parse(fs.readFileSync(target,'utf8')):{taskId:id,title:'t',state:'running',pid:1,startedAt:1,updatedAt:2,endedAt:null,subagentsStarted:0,timeoutMinutes:45};
+    fs.writeFileSync(target,JSON.stringify({...prior,...patch}));};
+  write(taskId,{});write(otherTask,{});
+  const chats={7:url,8:otherUrl},inspect={},commands=[],events=[];
+  const options={files,directory,taskDirectory,isAuthorized:()=>true,clock:()=>10,intervalMs:20,audit:e=>events.push(e),command:async(action,args)=>{
+    if(action==='tabs')return {ok:true,data:{windows:[{tabs:Object.keys(chats).map(id=>({tabId:Number(id),domain:'chatgpt.com'}))}]}};
+    if(args.code.startsWith('location.href === '))return {ok:true,data:{json:String(args.code.includes(chats[args.tabId]))}};
+    const payload=JSON.parse(args.code.slice(args.code.lastIndexOf(')(')+2,-1));
+    assert.equal(payload.url,chats[args.tabId]);
+    commands.push({tabId:args.tabId,...payload});
+    const state=payload.phase==='inspect'?(inspect[args.tabId]??{state:'ready'}):{state:payload.phase==='prepare'?'prepared':payload.phase==='send'?'clicked':'observed'};
+    return {ok:true,data:{json:JSON.stringify(state)}};
+  }};
+  const instances=[];const make=()=>{const s=createAutoResume(options);instances.push(s);return s;};
+  t.after(()=>{instances.forEach(s=>s.close());fs.rmSync(root,{recursive:true,force:true});});
+  return {directory,make,write,inspect,commands,events};
+}
+test('two running tasks bind to their own chats and each result goes to its own chat',async t=>{
+  const f=concurrentFixture(t),s=f.make();
+  s.arm({taskId,tabId:7,url,confirmed:true});
+  // A second task may be armed while the first binding is still pending.
+  s.arm({taskId:otherTask,tabId:8,url:otherUrl,confirmed:true});
+  assert.equal(s.statusAll().filter(b=>b.delivery==='pending').length,2);
+  assert.ok(s.hasBinding(taskId)&&s.hasBinding(otherTask));
+  f.write(otherTask,{state:'completed',endedAt:5});await s.run();
+  const sends=f.commands.filter(c=>c.phase==='send');
+  assert.equal(sends.length,1);assert.equal(sends[0].tabId,8);assert.match(sends[0].message,new RegExp(otherTask));
+  assert.deepEqual(s.statusAll().map(b=>[b.taskId,b.delivery]).sort(),[[otherTask,'delivered'],[taskId,'pending']].sort());
+  f.write(taskId,{state:'failed',endedAt:6});await s.run();
+  const all=f.commands.filter(c=>c.phase==='send');
+  assert.equal(all.length,2);assert.equal(all[1].tabId,7);assert.match(all[1].message,new RegExp(taskId));assert.match(all[1].message,/Durum: failed/);
+});
+test('one chat that is not ready does not hold back another task result',async t=>{
+  const f=concurrentFixture(t),s=f.make();
+  s.arm({taskId,tabId:7,url,confirmed:true});s.arm({taskId:otherTask,tabId:8,url:otherUrl,confirmed:true});
+  f.inspect[7]={state:'busy_or_unknown',reason:'not_settled'};
+  f.write(taskId,{state:'completed',endedAt:5});f.write(otherTask,{state:'completed',endedAt:5});
+  await s.run();await s.run();
+  assert.deepEqual(f.commands.filter(c=>c.phase==='send').map(c=>c.tabId),[8]);
+  const waiting=s.statusAll().find(b=>b.taskId===taskId);
+  assert.equal(waiting.delivery,'pending');assert.equal(waiting.waitingReason,'not_settled');assert.equal(typeof waiting.waitingSince,'number');
+  // The reason is audited once when it appears, not on every poll.
+  assert.equal(f.events.filter(e=>e.outcome==='waiting'&&e.stage==='not_settled').length,1);
+  f.inspect[7]={state:'ready'};await s.run();
+  assert.deepEqual(f.commands.filter(c=>c.phase==='send').map(c=>c.tabId),[8,7]);
+  assert.equal(s.statusAll().find(b=>b.taskId===taskId).waitingReason,undefined);
+});
+test('a single binding file from before concurrent tasks is migrated and still delivered',async t=>{
+  const f=concurrentFixture(t);
+  fs.mkdirSync(f.directory,{recursive:true});
+  fs.writeFileSync(path.join(f.directory,'binding.json'),JSON.stringify({version:1,taskId,tabId:7,url,expiresAt:10+3600000,delivery:'pending',eventId:null}));
+  const s=f.make();
+  assert.equal(s.status().taskId,taskId);
+  assert.equal(fs.existsSync(path.join(f.directory,'binding.json')),false);
+  assert.equal(fs.existsSync(path.join(f.directory,'bindings',taskId+'.json')),true);
+  f.write(taskId,{state:'completed',endedAt:5});await s.run();
+  assert.equal(s.status().delivery,'delivered');
+  assert.equal(f.commands.filter(c=>c.phase==='send').length,1);
+});
+test('disable with a task id stops only that task; without one it stops all',t=>{
+  const f=concurrentFixture(t),s=f.make();
+  s.arm({taskId,tabId:7,url,confirmed:true});s.arm({taskId:otherTask,tabId:8,url:otherUrl,confirmed:true});
+  s.disable(otherTask);
+  assert.deepEqual(s.statusAll().map(b=>[b.taskId,b.delivery]).sort(),[[otherTask,'disabled'],[taskId,'pending']].sort());
+  s.disable();assert.ok(s.statusAll().every(b=>b.delivery==='disabled'));
+});
+test('the page check names why a chat is not ready',async()=>{
+  const oldDoc=global.document,oldLoc=global.location;
+  let editors=[],buttons=[],turn='complete';
+  const box=text=>({innerText:text,getBoundingClientRect:()=>({width:100,height:20})});
+  global.location={href:url};global.document={body:{innerText:''},
+    querySelectorAll:s=>s.startsWith('[contenteditable')?editors:s==='[data-talvt-turn-state]'?[{getAttribute:()=>turn}]:s==='button'?buttons:[]};
+  const args={url,marker:'EVENT_9',phase:'inspect'};
+  try{
+    assert.deepEqual(await pageOperation(args),{state:'busy_or_unknown',reason:'no_editor'});
+    editors=[box('')];buttons=[{getBoundingClientRect:()=>({width:10,height:10}),getAttribute:k=>k==='aria-label'?'Durdur':null}];
+    assert.deepEqual(await pageOperation(args),{state:'busy_or_unknown',reason:'busy'});
+    buttons=[];turn='streaming';
+    assert.deepEqual(await pageOperation(args),{state:'busy_or_unknown',reason:'not_settled'});
+    turn='complete';editors=[box('yarım taslak')];
+    assert.deepEqual(await pageOperation(args),{state:'busy_or_unknown',reason:'draft'});
+    editors=[box('')];
+    assert.deepEqual(await pageOperation(args),{state:'ready'});
+  }finally{global.document=oldDoc;global.location=oldLoc;}
 });

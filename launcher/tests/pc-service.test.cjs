@@ -64,12 +64,13 @@ test('heartbeat auto arm requires a unique evidenced chat, respects settings and
   const url='https://chatgpt.com/c/22222222-3333-4444-8555-666666666666',other='https://chatgpt.com/c/33333333-4444-4555-8666-777777777777';
   let tabs=[],remembered,enabled=true,prior=null,now=10;const calls=[],events=[];
   const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>enabled,authorized:()=>true,clock:()=>now,audit:e=>events.push(e),
-    resume:{status:()=>prior,rememberedConversation:()=>remembered,arm:args=>calls.push(args)},
+    resume:{hasBinding:id=>prior?.taskId===id,followsSession:()=>false,status:()=>prior,rememberedConversation:()=>remembered,arm:args=>calls.push(args)},
     command:async(action,args)=>action==='tabs'?{ok:true,data:{windows:[{tabs:tabs.map((t,i)=>({tabId:i+1,domain:'chatgpt.com',sleeping:t.sleeping}))}]}}:{ok:true,data:{json:JSON.stringify(tabs[args.tabId-1])}}});
   tabs=[{url,busy:true,receipt:true},{url:other,busy:true,receipt:true}];await poll();assert.equal(calls.length,0);assert.equal(events.at(-1).reason,'ambiguous_chat');
   tabs=[{url,busy:false}];await poll();assert.equal(calls.length,0);
   tabs=[{url,busy:false,receipt:true},{url:other,busy:true}];enabled=false;await poll();assert.equal(calls.length,0);
-  enabled=true;prior={taskId:'other',delivery:'pending',expired:false};await poll();assert.equal(calls.length,0);
+  // Another task's open binding no longer blocks this task: concurrent tasks report to their own chats.
+  enabled=true;prior={taskId:'other',delivery:'pending',expired:false};await poll();assert.equal(calls.pop()?.taskId,taskId);
   prior=null;await poll();assert.deepEqual(calls.pop(),{taskId,tabId:1,url,confirmed:true,followConversation:false,automatic:true,allowEnded:true});
   tabs=[{url,busy:false},{url:other,busy:true}];remembered=url;await poll();assert.equal(calls.pop().url,url);
   // After the first 90 s the chat is still looked for while the task runs, at most every 15 s.
@@ -85,7 +86,7 @@ test('a task that ended before its chat was found is still armed from the rememb
   const url='https://chatgpt.com/c/22222222-3333-4444-8555-666666666666';
   const calls=[];let ended=[{taskId,sourceSession,startedAt:1,state:'failed'}];
   const poll=createAutoResumeAutoArmer({activeTasks:()=>[],endedTasks:()=>ended,enabled:()=>true,authorized:()=>true,clock:()=>60000,
-    resume:{status:()=>null,rememberedConversation:()=>url,arm:args=>calls.push(args)},
+    resume:{hasBinding:()=>false,followsSession:()=>false,status:()=>null,rememberedConversation:()=>url,arm:args=>calls.push(args)},
     command:async(action)=>action==='tabs'?{ok:true,data:{windows:[{tabs:[{tabId:4,domain:'chatgpt.com'}]}]}}:{ok:true,data:{json:JSON.stringify({url,busy:false})}}});
   await poll();
   assert.deepEqual(calls.pop(),{taskId,tabId:4,url,confirmed:true,followConversation:false,automatic:true,allowEnded:true});
@@ -100,7 +101,7 @@ test('automatic setup records a target read failure and retries the remembered c
   let sourceReady=false;
   const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],
     enabled:()=>true,authorized:()=>true,clock:()=>50,audit:e=>events.push(e),
-    resume:{status:()=>bindings.length?{taskId,delivery:'pending'}:null,rememberedConversation:()=>url,arm:binding=>bindings.push(binding)},
+    resume:{hasBinding:id=>bindings.some(b=>b.taskId===id),followsSession:()=>false,status:()=>bindings.length?{taskId,delivery:'pending'}:null,rememberedConversation:()=>url,arm:binding=>bindings.push(binding)},
     command:async(action,args)=>{
       if(action==='tabs')return {ok:true,data:{windows:[{tabs:[1,2,3].map(tabId=>({tabId,domain:'chatgpt.com'}))}]}};
       if(args.tabId===2)throw Error('unrelated tab disconnected');
@@ -121,7 +122,7 @@ test('an exact task receipt beats a different actively generating chat',async()=
   const bindings=[];
   let receiptVisible=false;
   const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>true,
-    authorized:()=>true,clock:()=>50,resume:{status:()=>null,rememberedConversation:()=>undefined,arm:b=>bindings.push(b)},
+    authorized:()=>true,clock:()=>50,resume:{hasBinding:id=>bindings.some(b=>b.taskId===id),followsSession:()=>false,status:()=>null,rememberedConversation:()=>undefined,arm:b=>bindings.push(b)},
     command:async(action,args)=>{
       if(action==='tabs')return {ok:true,data:{windows:[{tabs:[1,2].map(tabId=>({tabId,domain:'chatgpt.com'}))}]}};
       return {ok:true,data:{json:JSON.stringify(args.tabId===1?{url,busy:false,receipt:receiptVisible}:{url:wrong,busy:true,receipt:false})}};
@@ -234,7 +235,7 @@ test('auto arm accepts a project chat and treats the same chat in two tabs as on
   const url='https://chatgpt.com/g/g-p-6b04a7d8ab50819196bb7a89f144ceba-proje-calismalari/c/6b06d8fb-671c-83eb-ab6c-57d9144a84e1';
   const bindings=[],events=[];
   const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>true,authorized:()=>true,clock:()=>50,audit:e=>events.push(e),
-    resume:{status:()=>null,rememberedConversation:()=>undefined,arm:b=>bindings.push(b)},
+    resume:{hasBinding:id=>bindings.some(b=>b.taskId===id),followsSession:()=>false,status:()=>null,rememberedConversation:()=>undefined,arm:b=>bindings.push(b)},
     command:async(action)=>action==='tabs'?{ok:true,data:{windows:[{tabs:[1,2].map(tabId=>({tabId,domain:'chatgpt.com'}))}]}}:{ok:true,data:{json:JSON.stringify({url,busy:false,receipt:true})}}});
   await poll();assert.equal(bindings.length,1);assert.equal(bindings[0].url,url);assert.equal(bindings[0].tabId,1);
   assert.deepEqual(events.at(-1),{action:'auto_resume_auto_arm',outcome:'armed'});
