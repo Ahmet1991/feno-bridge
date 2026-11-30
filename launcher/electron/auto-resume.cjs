@@ -114,13 +114,26 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
       try{audit({action:'auto_resume_binding_migrated'});}catch{}
     }catch{try{audit({action:'auto_resume_migration_error'});}catch{}}
   }
+  // 01.12: every private read starts a verifying helper process. Guards re-read the binding up to
+  // twice a second and each cycle read every binding, which kept the launcher busy for minutes on a
+  // loaded PC. An unchanged file (same size and times) is served from memory.
+  const cache=new Map();
+  const signature=st=>st.size+':'+st.mtimeMs+':'+st.ctimeMs+':'+st.ino;
   function load(bid){
     const p=target(bid);
-    if(!fs.existsSync(p))return null;
-    try{return validBinding(JSON.parse(files.readPrivateFile(p,16384).toString('utf8')));}
-    catch(e){if(e?.code==='ENOENT')return null;throw e;}
+    let st;try{st=fs.statSync(p);}catch(e){if(e?.code==='ENOENT'){cache.delete(bid);return null;}throw e;}
+    const hit=cache.get(bid);
+    if(hit&&hit.sig===signature(st))return JSON.parse(hit.json);
+    try{
+      const json=JSON.stringify(validBinding(JSON.parse(files.readPrivateFile(p,16384).toString('utf8'))));
+      cache.set(bid,{sig:signature(st),json});return JSON.parse(json);
+    }catch(e){cache.delete(bid);if(e?.code==='ENOENT')return null;throw e;}
   }
-  function save(bid,b){files.ensurePrivateDirectory(bindingsDirectory);files.writePrivateAtomic(target(bid),Buffer.from(JSON.stringify(validBinding(b))));}
+  function save(bid,b){
+    const json=JSON.stringify(validBinding(b));
+    files.ensurePrivateDirectory(bindingsDirectory);files.writePrivateAtomic(target(bid),Buffer.from(json));
+    try{cache.set(bid,{sig:signature(fs.statSync(target(bid))),json});}catch{cache.delete(bid);}
+  }
   /** Every readable binding, newest expiry first; long-expired files are pruned. */
   function list(){
     migrate();

@@ -6,7 +6,7 @@ const sourceSession='a'.repeat(64),otherSession='b'.repeat(64);
 function fixture(t){
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'feno-auto-resume-')),directory=path.join(root,'resume'),taskDirectory=path.join(root,'tasks'),taskPath=path.join(taskDirectory,taskId,'state.json');
   fs.mkdirSync(path.dirname(taskPath),{recursive:true});
-  const files={readPrivateFile:p=>fs.readFileSync(p),assertPrivatePath(){},ensurePrivateDirectory:p=>fs.mkdirSync(p,{recursive:true}),writePrivateAtomic:(p,v)=>{fs.writeFileSync(p+'.tmp',v);fs.renameSync(p+'.tmp',p);}};
+  const reads=[];const files={readPrivateFile:p=>{reads.push(p);return fs.readFileSync(p);},assertPrivatePath(){},ensurePrivateDirectory:p=>fs.mkdirSync(p,{recursive:true}),writePrivateAtomic:(p,v)=>{fs.writeFileSync(p+'.tmp',v);fs.renameSync(p+'.tmp',p);}};
   let record={taskId,title:'test task',state:'running',pid:123,startedAt:1,updatedAt:2,endedAt:null,subagentsStarted:3,timeoutMinutes:45};
   fs.writeFileSync(taskPath,JSON.stringify(record));
   let authorized=true,inspect='ready',send='clicked',verify='observed',commands=[],tabs=[7],brokenTabs=[],sleepingTabs=[],now=10;const wakes=[],opens=[];
@@ -36,7 +36,7 @@ function fixture(t){
       fs.writeFileSync(target,JSON.stringify({...record,taskId,sourceSession,state:'completed',startedAt,updatedAt:startedAt+1,endedAt:startedAt+1}));},
     setClock:value=>now=value,
     complete:(state='completed',resultSeenAt)=>{record={...record,state,endedAt:3,...(resultSeenAt===undefined?{}:{resultSeenAt})};fs.writeFileSync(taskPath,JSON.stringify(record));},
-    setAuthorized:v=>authorized=v,setInspect:v=>inspect=v,setSend:v=>send=v,setVerify:v=>verify=v,setTabs:v=>tabs=v,setBrokenTabs:v=>brokenTabs=v,setSleepingTabs:v=>sleepingTabs=v,wakes,opens};
+    setAuthorized:v=>authorized=v,setInspect:v=>inspect=v,setSend:v=>send=v,setVerify:v=>verify=v,setTabs:v=>tabs=v,setBrokenTabs:v=>brokenTabs=v,setSleepingTabs:v=>sleepingTabs=v,wakes,opens,reads};
 }
 test('only the automatic armer binds a task that already ended unseen, and the result is then delivered',async t=>{
   const f=fixture(t),s=f.make();f.setSource(sourceSession);f.complete('failed');
@@ -335,4 +335,15 @@ test('a bound chat open in no tab is reopened in the background, at most every f
   f.setTabs([11]);await s.run();
   assert.equal(s.status().tabId,11);assert.equal(s.status().delivery,'delivered');
   assert.equal(f.commands.filter(x=>x.phase==='send').length,1);
+});
+test('an unchanged binding is served from memory instead of a helper read each time',async t=>{
+  const f=fixture(t),s=f.make();f.arm(s);
+  const bindingReads=()=>f.reads.filter(p=>p.includes('bindings')).length;
+  const before=bindingReads();
+  for(let i=0;i<20;i++)s.status();
+  await s.run();await s.run();
+  assert.equal(bindingReads(),before);
+  // A change on disk is read again.
+  f.saveBinding({...f.binding(),delivery:'disabled'});
+  assert.equal(s.status().delivery,'disabled');assert.equal(bindingReads(),before+1);
 });
