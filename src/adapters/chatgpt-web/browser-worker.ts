@@ -1299,6 +1299,35 @@ type SelectedChatGptWebModelMode = ChatGptWebModelMode & {
   selection?: { url: string; label: string };
 };
 
+// ChatGPT shows a dropped response stream as a page-level alert ("Error in message stream" /
+// "Mesaj akışında hata" plus a Retry button) outside the response turn. The regenerate action
+// check above never sees it, so on 30.11 five turns waited the full 900 s no-progress limit.
+const CHATGPT_STREAM_ERROR_TEXT = /Error in message stream|Mesaj akışında hata/i;
+/** How long the alert must stay visible before the turn is ended; a stale alert vanishes sooner. */
+export const CHATGPT_STREAM_ERROR_CONFIRM_MS = 15_000;
+type ChatGptAlertScope = Pick<Page, "locator">;
+export async function chatGptStreamErrorAlertVisible(page: ChatGptAlertScope): Promise<boolean> {
+  return page.locator('[role="alert"]').filter({ hasText: CHATGPT_STREAM_ERROR_TEXT }).last()
+    .isVisible().catch(() => false);
+}
+/** Ends a turn once ChatGPT's stream-error alert has stayed visible for the confirmation window. */
+export class ChatGptStreamErrorWatch {
+  private visibleSince: number | undefined;
+  constructor(private readonly confirmMs = CHATGPT_STREAM_ERROR_CONFIRM_MS) {}
+  observe(visible: boolean, now = Date.now()): ChatGptWebAdapterError | undefined {
+    if (!visible) {
+      this.visibleSince = undefined;
+      return undefined;
+    }
+    this.visibleSince ??= now;
+    if (now - this.visibleSince < this.confirmMs) return undefined;
+    return new ChatGptWebAdapterError(
+      "ChatGPT stopped the response with 'Error in message stream'. Retry the turn.",
+      { status: 502, errorType: "server_error", code: "upstream_server_error", retryable: true },
+    );
+  }
+}
+
 export async function throwIfChatGptTerminalErrorAlert(scope: ChatGptTextScope): Promise<void> {
   if (await scope.getByTestId("regenerate-thread-error-button").last().isVisible().catch(() => false)) {
     throw new ChatGptWebAdapterError(
@@ -7035,6 +7064,7 @@ export class ChatGptBrowserWorker {
         });
       };
       const domHealthTracker = new ChatGptTurnDomHealthTracker();
+      const streamErrorWatch = new ChatGptStreamErrorWatch();
       const responseDomCache: ChatGptResponseDomCache = {};
       let consecutiveObservationRebinds = 0;
       let lastPageReadAt = Date.now();
@@ -7080,6 +7110,11 @@ export class ChatGptBrowserWorker {
         }
         await throwIfChatGptSessionFailureAlert(page);
         await throwIfChatGptTerminalErrorAlert(responseTurn.locator);
+        const streamError = streamErrorWatch.observe(await chatGptStreamErrorAlertVisible(page));
+        if (streamError) {
+          await diagnostics.capture(page, "stream-error-alert");
+          throw streamError;
+        }
 
         if (mode.localTools && await resolveChatGptToolConfirmation(
           page,

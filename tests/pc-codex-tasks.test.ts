@@ -46,7 +46,7 @@ test('full access excludes task permission; explicit extra remains valid',()=>{
 });
 function fixture(options:Partial<Parameters<typeof createCodexTaskManager>[0]>={}){
   const directory=mkdtempSync(join(tmpdir(),'codex-task-test-'));
-  let locked=false,alive=false,health=true,installed=true,tabs:number|null=2,now=Date.now(),stopCount=0;
+  const locks=new Set<string>();let alive=false,health=true,installed=true,tabs:number|null=2,now=Date.now(),stopCount=0;
   let complete:(r:{exitCode:number})=>void=()=>{},spec:PcCommandSpec|undefined;
   const launches:{spec:PcCommandSpec;cwd:string}[]=[];
   let output:(bytes:Buffer)=>void=()=>{},errorOutput:(bytes:Buffer)=>void=()=>{};
@@ -57,8 +57,8 @@ function fixture(options:Partial<Parameters<typeof createCodexTaskManager>[0]>={
     writePrivateAtomic:(p:string,b:Buffer)=>writeFileSync(p,b),
     inspectProcess:(pid:number)=>({state:pid===process.pid||alive?'alive':'dead',startTime:'fixture'}),
   };
-  const make=()=>createCodexTaskManager({directory,files,acquireLock:()=>{
-    if(locked)throw Object.assign(Error('busy'),{code:'pc_resource_busy'});locked=true;return {close(){locked=false;}};
+  const make=()=>createCodexTaskManager({directory,files,acquireLock:(path:string)=>{
+    if(locks.has(path))throw Object.assign(Error('busy'),{code:'pc_resource_busy'});locks.add(path);return {close(){locks.delete(path);}};
   },health:async()=>health,activeTabs:async()=>tabs,executable:()=>installed?{command:'fixture.exe'}:undefined,
   catalog:()=>catalog,port:()=>17841,isGitRepo:()=>true,clock:()=>now,minuteMs:50,heartbeatMs:10,
   spawn:(s,cwd,stdout,stderr)=>{spec=s;launches.push({spec:s,cwd});output=stdout;errorOutput=stderr;alive=true;const exited=new Promise<{exitCode:number}>(resolve=>{complete=r=>{alive=false;resolve(r);};});
@@ -103,7 +103,7 @@ test('a transient exit resumes the same session and retains task ownership and p
     expect(cwd).toBe(f.input.projectRoot);
     expect(readFileSync(spec.stdinFile!,'utf8')).toContain('kaldığın yerden');
     expect(f.manager.list()[0]).toMatchObject({state:'running',attempts:1});
-    await expect(f.make().start(f.input)).rejects.toThrow('pc_codex_busy');
+    await expect(f.make().start(f.input)).rejects.toThrow('pc_codex_project_busy');
     f.succeed();
     expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'completed',attempts:1});
   }finally{await f.cleanup();}
@@ -284,8 +284,8 @@ test('input and preflight limits, exclusive ownership across managers',async()=>
     f.setInstalled(true);f.setTabs(5);await expect(f.manager.start(f.input)).rejects.toThrow('pc_codex_tabs_full');
     f.setTabs(2);const task=await f.manager.start(f.input);expect(task).toMatchObject({state:'running',maxSubagents:2,activeTabs:2});
     expect(f.manager.activeCount()).toBe(1);
-    await expect(f.manager.start(f.input)).rejects.toThrow('pc_codex_busy');
-    await expect(f.make().start(f.input)).rejects.toThrow('pc_codex_busy');
+    await expect(f.manager.start(f.input)).rejects.toThrow('pc_codex_project_busy');
+    await expect(f.make().start(f.input)).rejects.toThrow('pc_codex_project_busy');
     expect(JSON.stringify(f.manager.list())).not.toContain(f.input.prompt);
     await expect(f.manager.wait(task.taskId,51)).rejects.toThrow();
     expect(await f.manager.cancel(task.taskId)).toEqual({state:'cancelled'});expect(f.stopCount).toBe(1);
@@ -553,9 +553,9 @@ test('a failed exit observation keeps the task busy until its process is gone, t
     const task=await f.manager.start(f.input);
     rejectExit(Object.assign(Error('pc_job_containment_failed'),{operation:'PeekNamedPipe'}));
     expect(await f.manager.wait(task.taskId,1)).toMatchObject({state:'failed',error:'pc_codex_exit_unconfirmed'});
-    await expect(f.manager.start(f.input)).rejects.toThrow('pc_codex_busy');
+    await expect(f.manager.start(f.input)).rejects.toThrow('pc_codex_project_busy');
     await Bun.sleep(30);
-    await expect(f.make().start(f.input)).rejects.toThrow('pc_codex_busy');
+    await expect(f.make().start(f.input)).rejects.toThrow('pc_codex_project_busy');
     processAlive=false;
     const next=await f.manager.start(f.input);
     expect(next.taskId).not.toBe(task.taskId);

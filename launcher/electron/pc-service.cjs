@@ -73,12 +73,12 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
     for(const id of reasons.keys())if(!tasks.some(t=>t.taskId===id))reasons.delete(id);
     for(const id of probed.keys())if(!tasks.some(t=>t.taskId===id))probed.delete(id);
     for(const task of tasks){
-      const now=clock(),prior=resume.status();
-      if(prior?.taskId===task.taskId)continue;
+      const now=clock();
+      // Concurrent tasks each get their own binding; only this task's own binding stops a new one.
+      if(resume.hasBinding(task.taskId))continue;
       if(now-task.startedAt>=AUTO_ARM_FAST_MS&&now-(probed.get(task.taskId)??-Infinity)<AUTO_ARM_SLOW_POLL_MS)continue;
-      if(prior&&!prior.expired&&['pending','claimed'].includes(prior.delivery)){report(task.taskId,'binding_exists');continue;}
       // Let the existing explicitly granted follow binding select its own next task.
-      if(prior?.followingUntil&&!prior.expired&&prior.delivery==='delivered'&&resume.followsSession(task.sourceSession))continue;
+      if(resume.followsSession(task.sourceSession))continue;
       const guard=()=>enabled()&&authorized()&&candidates().some(t=>t.taskId===task.taskId);
       probed.set(task.taskId,now);
       try{
@@ -103,8 +103,7 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
         const candidates=remembered?found.filter(t=>t.url===remembered):receipts;
         if(unknown&&!candidates.length){report(task.taskId,'tab_state_unknown');continue;}
         if(candidates.length!==1){report(task.taskId,candidates.length?'ambiguous_chat':remembered?'remembered_chat_unavailable':'no_chat_evidence');continue;}
-        const current=resume.status();
-        if(current?.taskId===task.taskId||current&&!current.expired&&['pending','claimed'].includes(current.delivery)){report(task.taskId,'binding_exists');continue;}
+        if(resume.hasBinding(task.taskId)){report(task.taskId,'binding_exists');continue;}
         if(!guard())continue;
         const {tabId,url}=candidates[0];resume.arm({taskId:task.taskId,tabId,url,confirmed:true,followConversation:false,automatic:true,allowEnded:true});
         try{audit({action:'auto_resume_auto_arm',outcome:'armed'});}catch{}
@@ -303,6 +302,7 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
     listCodexTasks:()=>activeTasks().map(({taskId,title,startedAt,subagentsStarted})=>({taskId,title,startedAt,subagentsStarted})),
     stopCodexTask(id){if(!started||stopped||policy.profileId!=='pc2-normal')throw deny();requestCancel(taskFiles,taskDirectory,id,clock());return true;},
     autoResumeStatus(){return autoResume?.status()||null;},
+    autoResumeStatusAll(){return autoResume?.statusAll()||[];},
     autoResumeDisable(){autoResume?.disable();return true;},
     async autoResumeResolveChat(taskId){
       const guard=()=>started&&!stopped&&chromeReady&&controller.status().enabled&&scope?.fullAccess===true&&scope.permissions.includes('chrome.user')&&scope.permissions.includes('codex.tasks')&&taskFlags().pcCodexTasks&&activeTasks().some(t=>t.taskId===taskId);

@@ -7,7 +7,8 @@ import type {PcCommandSpec} from '../src/pc-control/jobs';
 
 test('explicit waiting survives multiple resumes, retains ownership and completes once',async()=>{
   const directory=mkdtempSync(join(tmpdir(),'feno-wait-regression-'));
-  let locked=false,alive=false;
+  const locks=new Set<string>();let alive=false;
+  const ownsRun=()=>[...locks].some(p=>p.endsWith('run.lock'));
   let spec:PcCommandSpec|undefined,launches=0;
   let complete:(r:{exitCode:number})=>void=()=>{};
   let errorOutput:(b:Buffer)=>void=()=>{};
@@ -16,7 +17,7 @@ test('explicit waiting survives multiple resumes, retains ownership and complete
       readPrivateFile:(p,max)=>{const b=readFileSync(p);if(b.length>max)throw Error('large');return b;},
       writePrivateAtomic:(p,b)=>writeFileSync(p,b),
       inspectProcess:pid=>({state:pid===process.pid||alive?'alive':'dead',startTime:'fixture'})},
-    acquireLock:()=>{if(locked)throw Error('busy');locked=true;return {close(){locked=false;}};},
+    acquireLock:path=>{if(locks.has(path))throw Object.assign(Error('busy'),{code:'pc_resource_busy'});locks.add(path);return {close(){locks.delete(path);}};},
     health:async()=>true,activeTabs:async()=>0,executable:()=>({command:'fixture.exe'}),
     catalog:()=>({models:[{slug:'chatgpt-web/high'}]}),port:()=>17841,isGitRepo:()=>true,
     minuteMs:1000,heartbeatMs:10,taskWaitPollMs:15,
@@ -34,12 +35,12 @@ test('explicit waiting survives multiple resumes, retains ownership and complete
       const until=performance.now()+500;
       while(launches<i+2&&performance.now()<until)await Bun.sleep(5);
       expect(launches).toBe(i+2);
-      expect(locked).toBe(true);
+      expect(ownsRun()).toBe(true);
       expect(readFileSync(spec!.stdinFile!,'utf8')).toContain('yeniden başlatma');
     }
     writeFileSync(join(dirname(spec!.stdinFile!),'son.md'),'FENO_DURUM: TAMAM\n');
     complete({exitCode:0});
     expect(await manager.wait(task.taskId,1)).toMatchObject({state:'completed',attempts:3});
-    expect(locked).toBe(false);
+    expect(ownsRun()).toBe(false);
   }finally{await manager.interrupt();rmSync(directory,{recursive:true,force:true});}
 });
