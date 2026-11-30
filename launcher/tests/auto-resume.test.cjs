@@ -21,7 +21,8 @@ function fixture(t){
     const payload=JSON.parse(args.code.slice(args.code.lastIndexOf(')(')+2,-1));
     commands.push(payload);
     if(payload.phase==='send'&&send==='throw')throw Error('lost response');
-    return {ok:true,data:{json:JSON.stringify({state:payload.phase==='inspect'?(typeof inspect==='function'?inspect():inspect):payload.phase==='prepare'?'prepared':payload.phase==='send'?send:verify})}};
+    const value=v=>typeof v==='function'?v():v;
+    return {ok:true,data:{json:JSON.stringify({state:payload.phase==='inspect'?value(inspect):payload.phase==='prepare'?'prepared':payload.phase==='send'?send:value(verify)})}};
   }};
   const instances=[];const make=()=>{const s=createAutoResume(options);instances.push(s);return s;};
   t.after(()=>{instances.forEach(s=>s.close());fs.rmSync(root,{recursive:true,force:true});});
@@ -105,11 +106,33 @@ test('wrong or busy conversation defers sending; revocation prevents polling',as
 test('uncertain send is reconciled after restart without sending again',async t=>{
   const f=fixture(t),s=f.make();f.arm(s);f.complete('failed');f.setSend('throw');f.setVerify('unconfirmed');await s.run();
   assert.equal(s.status().delivery,'needs_review');s.close();
+  // The editor no longer holds the exact notification, so nothing is clicked again.
+  f.setSend('draft_changed');
   const next=f.make();await next.run();assert.equal(next.status().delivery,'needs_review');
   f.setTabs([8]);f.setVerify('observed');await next.run();
   assert.equal(next.status().delivery,'delivered');assert.equal(next.status().tabId,8);
-  assert.equal(f.commands.filter(x=>x.phase==='send').length,1);
+  assert.equal(f.commands.filter(x=>x.phase==='send').length,2);
   assert.match(f.commands.find(x=>x.phase==='send').message,/Durum: failed/);
+});
+test('an uncertain send left unsent in the editor is clicked again and delivered',async t=>{
+  const f=fixture(t),s=f.make();f.arm(s);f.complete();f.setSend('throw');f.setVerify('unconfirmed');await s.run();
+  assert.equal(s.status().delivery,'needs_review');
+  // The exact notification still sits in the editor: the page clicks it, then the chat shows it.
+  let verifies=0;f.setSend('clicked');f.setVerify(()=>++verifies>1?'observed':'unconfirmed');
+  await s.run();
+  assert.equal(s.status().delivery,'delivered');
+  const sends=f.commands.filter(x=>x.phase==='send');
+  assert.equal(sends.length,2);assert.equal(sends[0].message,sends[1].message);
+  await s.run();assert.equal(f.commands.filter(x=>x.phase==='send').length,2);
+});
+test('an uncertain claim with nothing staged is queued again and sent once',async t=>{
+  const f=fixture(t),s=f.make();f.arm(s);f.complete();f.setSend('throw');f.setVerify('unconfirmed');await s.run();
+  assert.equal(s.status().delivery,'needs_review');
+  f.setSend('not_staged');await s.run();
+  assert.equal(s.status().delivery,'pending');assert.equal(f.binding().eventId,null);
+  f.setSend('clicked');f.setVerify('observed');await s.run();
+  assert.equal(s.status().delivery,'delivered');
+  assert.equal(f.commands.filter(x=>x.phase==='prepare').length,2);
 });
 test('pending event recovers a unique replacement tab, never an ambiguous one',async t=>{
   const f=fixture(t),s=f.make();f.arm(s);f.complete();f.setTabs([8,9]);
@@ -128,8 +151,10 @@ test('page adapter stages draft and clicks only the exact notification after but
   const oldDoc=global.document,oldLoc=global.location;let clicks=0,available=false,turnState='complete';
   const msg='[FENO AUTO RESUME] EVENT_123 | Durum: completed';
   const editor={innerText:'',getBoundingClientRect:()=>({width:100,height:20}),focus(){}};
-  const button={disabled:false,getBoundingClientRect:()=>({width:20,height:20}),getAttribute:k=>k==='aria-label'?'Gönder':null,click(){clicks++;editor.innerText='';}};
-  global.location={href:url};global.document={body:{innerText:'Yanıt tamamlandı'},
+  const body={innerText:'Yanıt tamamlandı'};
+  // A submitted message leaves the editor and appears on the page.
+  const button={disabled:false,getBoundingClientRect:()=>({width:20,height:20}),getAttribute:k=>k==='aria-label'?'Gönder':null,click(){clicks++;editor.innerText='';body.innerText+=' '+msg;}};
+  global.location={href:url};global.document={body,
     querySelectorAll:s=>s.startsWith('[contenteditable')?[editor]:s==='[data-talvt-turn-state]'?[{getAttribute:()=>turnState}]:s==='button'&&available?[button]:[],
     execCommand:(cmd,ui,value)=>{editor.innerText=value;return false;}};
   try{
@@ -137,6 +162,8 @@ test('page adapter stages draft and clicks only the exact notification after but
     turnState='streaming';assert.equal((await pageOperation({...args,phase:'inspect'})).state,'busy_or_unknown');
     turnState='complete';
     assert.equal((await pageOperation({...args,phase:'inspect'})).state,'ready');
+    // Nothing staged and nothing on the page: the send phase reports it instead of a changed draft.
+    assert.equal((await pageOperation({...args,phase:'send'})).state,'not_staged');assert.equal(clicks,0);
     assert.equal((await pageOperation({...args,phase:'prepare'})).state,'prepared');
     assert.equal((await pageOperation({...args,phase:'send'})).state,'send_unavailable');assert.equal(clicks,0);
     available=true;editor.innerText='user draft';assert.equal((await pageOperation({...args,phase:'send'})).state,'draft_changed');assert.equal(clicks,0);

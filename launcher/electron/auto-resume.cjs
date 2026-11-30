@@ -68,6 +68,8 @@ async function pageOperation(input){
   if(input.phase!=='send')return {state:'invalid_phase'};
   // Dispatch in a separate broker command after the framework has rendered Send.
   // Exact text comparison prevents clicking a user-edited draft.
+  // An empty editor with no marker anywhere on the page means the notification was never staged.
+  if(!e.innerText.trim()&&!markerSeen())return {state:'not_staged'};
   if(e.innerText.trim()!==input.message)return {state:'draft_changed'};
   const buttons=[...document.querySelectorAll('button')].filter(b=>visible(b)&&!b.disabled&&
     (/^(Gönder|Send|Send prompt)$/i.test(b.getAttribute('aria-label')||'')||b.getAttribute('data-testid')==='send-button'));
@@ -210,6 +212,31 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
     try{audit({action:'auto_resume_delivery',outcome:'delivered',stage:'chat_already_has_result'});}catch{}
     return true;
   }
+  // A send or prepare whose answer was lost leaves an uncertain claim (30.11: the exact
+  // notification sat unsent in the editor for 39 minutes). The page clicks only while the editor
+  // holds exactly this notification, so a submitted one (editor emptied) is never sent twice.
+  // An empty editor with no marker on the page means nothing was staged: queue it again.
+  async function finishUncertain(bid,b,e){
+    const r=await page(bid,b,'send',e.marker,e.message);
+    if(!current(bid,b))return;
+    if(r.state==='not_staged'){
+      save(bid,{...b,delivery:'pending',eventId:null});
+      try{audit({action:'auto_resume_delivery',outcome:'requeued',stage:'not_staged'});}catch{}
+      return;
+    }
+    if(r.state!=='clicked')return;
+    for(let i=0;i<5&&allowed()&&b.expiresAt>clock();i++){
+      await new Promise(resolve=>setTimeout(resolve,250));
+      if(!current(bid,b))return;
+      try{if((await page(bid,b,'verify',e.marker)).state==='observed'){
+        save(bid,{...b,delivery:'delivered'});
+        try{audit({action:'auto_resume_delivery',outcome:'delivered',stage:'resent'});}catch{}
+        return;
+      }}catch{}
+    }
+    if(b.delivery!=='needs_review')save(bid,{...b,delivery:'needs_review'});
+    try{audit({action:'auto_resume_delivery',outcome:'needs_review',stage:'resent_unconfirmed'});}catch{}
+  }
   async function cycleOne(bid){
     let b=load(bid);
     if(!b||b.expiresAt<=clock())return;
@@ -233,7 +260,9 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
       if(verification.result.state==='observed'&&current(bid,b)){
         save(bid,{...b,delivery:'delivered'});
         try{audit({action:'auto_resume_delivery',outcome:'delivered',stage:'reconciled'});}catch{}
+        return;
       }
+      if(verification.result.state==='unconfirmed'&&current(bid,b))await finishUncertain(bid,b,e);
       return;
     }
     const inspection=await readPage(bid,b,'inspect',e.marker);
