@@ -275,3 +275,28 @@ test('auto arm reports the remembered chat as unavailable when no sleeping tab c
   await poll();
   assert.deepEqual(woken,[2]);assert.equal(events.at(-1).reason,'remembered_chat_unavailable');
 });
+test('auto arm opens the remembered chat in a background tab when it is not open in Chrome, once per interval',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64);
+  const url='https://chatgpt.com/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793-yigit-home-perde-hali/c/22222222-3333-4444-8555-666666666666';
+  const other='https://chatgpt.com/c/33333333-4444-4555-8666-777777777777';
+  const events=[],bindings=[],opens=[],timeouts=[];let open=false,now=10,broken=false;
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>true,authorized:()=>true,clock:()=>now,audit:e=>events.push(e),
+    resume:{hasBinding:id=>bindings.some(b=>b.taskId===id),followsSession:()=>false,status:()=>null,rememberedConversation:()=>url,arm:b=>bindings.push(b)},
+    command:async(action,args)=>{
+      if(action==='tabs'){timeouts.push(args.timeoutSeconds);return {ok:true,data:{windows:[{tabs:[{tabId:1,domain:'chatgpt.com'},...(open?[{tabId:9,domain:'chatgpt.com'}]:[])]}]}};}
+      if(action==='open'){opens.push(args.url);return {ok:true,data:{tabId:9,domain:'chatgpt.com'}};}
+      if(action==='keep_awake')return {ok:true,data:{woke:false}};
+      if(args.tabId===1&&broken)return {ok:false};
+      return {ok:true,data:{json:JSON.stringify(args.tabId===1?{url:other,busy:false}:{url,busy:false})}};
+    }});
+  // An unreadable tab might be the chat itself: nothing is opened then.
+  broken=true;await poll();assert.deepEqual(opens,[]);assert.equal(events.at(-1).reason,'tab_state_unknown');
+  broken=false;await poll();
+  assert.deepEqual(opens,[url]);assert.equal(events.at(-1).reason,'opening_chat');assert.equal(bindings.length,0);
+  // Not opened twice within the interval while the new tab loads.
+  now=60000;await poll();assert.deepEqual(opens,[url]);
+  open=true;now=200000;await poll();
+  assert.equal(bindings.length,1);assert.equal(bindings[0].tabId,9);assert.equal(bindings[0].url,url);
+  assert.ok(timeouts.every(t=>t===25));
+});
