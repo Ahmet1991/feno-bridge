@@ -9,9 +9,10 @@ function fixture(t){
   const files={readPrivateFile:p=>fs.readFileSync(p),assertPrivatePath(){},ensurePrivateDirectory:p=>fs.mkdirSync(p,{recursive:true}),writePrivateAtomic:(p,v)=>{fs.writeFileSync(p+'.tmp',v);fs.renameSync(p+'.tmp',p);}};
   let record={taskId,title:'test task',state:'running',pid:123,startedAt:1,updatedAt:2,endedAt:null,subagentsStarted:3,timeoutMinutes:45};
   fs.writeFileSync(taskPath,JSON.stringify(record));
-  let authorized=true,inspect='ready',send='clicked',verify='observed',commands=[],tabs=[7],brokenTabs=[],sleepingTabs=[],now=10;const wakes=[];
+  let authorized=true,inspect='ready',send='clicked',verify='observed',commands=[],tabs=[7],brokenTabs=[],sleepingTabs=[],now=10;const wakes=[],opens=[];
   const options={files,directory,taskDirectory,isAuthorized:()=>authorized,clock:()=>now,intervalMs:20,command:async(action,args)=>{
     if(action==='tabs')return {ok:true,data:{windows:[{tabs:[...tabs.map(tabId=>({tabId,domain:'chatgpt.com'})),...sleepingTabs.map(tabId=>({tabId,domain:'chatgpt.com',sleeping:true}))]}]}};
+    if(action==='open'){opens.push(args.url);return {ok:true,data:{tabId:11,domain:'chatgpt.com'}};}
     if(action==='keep_awake'){wakes.push(args.tabId);sleepingTabs=sleepingTabs.filter(id=>id!==args.tabId);tabs=[...tabs,args.tabId];return {ok:true,data:{domain:'chatgpt.com',woke:true}};}
     assert.equal(action,'js');assert.ok(args.code.includes(url));
     if(args.code.startsWith('location.href === ')){
@@ -35,7 +36,7 @@ function fixture(t){
       fs.writeFileSync(target,JSON.stringify({...record,taskId,sourceSession,state:'completed',startedAt,updatedAt:startedAt+1,endedAt:startedAt+1}));},
     setClock:value=>now=value,
     complete:(state='completed',resultSeenAt)=>{record={...record,state,endedAt:3,...(resultSeenAt===undefined?{}:{resultSeenAt})};fs.writeFileSync(taskPath,JSON.stringify(record));},
-    setAuthorized:v=>authorized=v,setInspect:v=>inspect=v,setSend:v=>send=v,setVerify:v=>verify=v,setTabs:v=>tabs=v,setBrokenTabs:v=>brokenTabs=v,setSleepingTabs:v=>sleepingTabs=v,wakes};
+    setAuthorized:v=>authorized=v,setInspect:v=>inspect=v,setSend:v=>send=v,setVerify:v=>verify=v,setTabs:v=>tabs=v,setBrokenTabs:v=>brokenTabs=v,setSleepingTabs:v=>sleepingTabs=v,wakes,opens};
 }
 test('only the automatic armer binds a task that already ended unseen, and the result is then delivered',async t=>{
   const f=fixture(t),s=f.make();f.setSource(sourceSession);f.complete('failed');
@@ -324,4 +325,14 @@ test('a bound chat put to sleep is woken and the notification then delivered',as
   assert.deepEqual(f.wakes,[7]);assert.equal(s.status().delivery,'pending');
   await s.run();
   assert.equal(s.status().delivery,'delivered');assert.equal(f.commands.filter(x=>x.phase==='send').length,1);
+});
+test('a bound chat open in no tab is reopened in the background, at most every five minutes, then delivered',async t=>{
+  const f=fixture(t),s=f.make();f.arm(s);f.complete();
+  // The bound tab now shows another chat and no tab has this one.
+  f.setTabs([]);
+  await s.run();assert.deepEqual(f.opens,[url]);assert.equal(s.status().delivery,'pending');
+  await s.run();assert.deepEqual(f.opens,[url]);
+  f.setTabs([11]);await s.run();
+  assert.equal(s.status().tabId,11);assert.equal(s.status().delivery,'delivered');
+  assert.equal(f.commands.filter(x=>x.phase==='send').length,1);
 });
