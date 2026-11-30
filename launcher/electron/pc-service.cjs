@@ -70,11 +70,18 @@ const AUTO_ARM_TABS_TIMEOUT_S=25,AUTO_ARM_PROBE_TIMEOUT_S=10;
 const AUTO_ARM_OPEN_INTERVAL_MS=5*60000;
 function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,authorized,resume,command,clock=Date.now,audit=()=>{}}){
   let pending;const reasons=new Map(),probed=new Map(),opened=new Map();
-  function candidates(){const live=activeTasks(),ids=new Set(live.map(t=>t.taskId));return [...live,...endedTasks().filter(t=>!ids.has(t.taskId))];}
+  // Reading the task records starts a helper process; guards ask often (the broker re-checks a pending
+  // command twice a second), so a guard reuses the list read at most 2 s ago. Each poll reads afresh.
+  let memo={at:-Infinity,list:[]};
+  function candidates(fresh=false){
+    const t=clock();if(!fresh&&t-memo.at<2000&&t>=memo.at)return memo.list;
+    const live=activeTasks(),ids=new Set(live.map(t=>t.taskId));
+    const list=[...live,...endedTasks().filter(t=>!ids.has(t.taskId))];memo={at:t,list};return list;
+  }
   function report(taskId,reason){if(reasons.get(taskId)===reason)return;reasons.set(taskId,reason);try{audit({action:'auto_resume_auto_arm',outcome:'skipped',reason});}catch{}}
   async function poll(){
     if(!enabled()||!authorized())return;
-    const tasks=candidates();
+    const tasks=candidates(true);
     for(const id of reasons.keys())if(!tasks.some(t=>t.taskId===id))reasons.delete(id);
     for(const id of probed.keys())if(!tasks.some(t=>t.taskId===id))probed.delete(id);
     for(const id of opened.keys())if(!tasks.some(t=>t.taskId===id))opened.delete(id);
