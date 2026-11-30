@@ -81,7 +81,7 @@ async function pageOperation(input){
 // Each Codex task has its own binding file, so concurrent tasks report to their own chats.
 // The file name is the binding id: the task id at arm time. A follow binding keeps its file
 // when it moves on to the next task of the same chat session.
-const MAX_BINDINGS=16,BINDING_RETENTION=7*24*60*60*1000;
+const MAX_BINDINGS=16,BINDING_RETENTION=7*24*60*60*1000,REOPEN_INTERVAL=5*60000;
 function createAutoResume({files,directory,taskDirectory,command,isAuthorized,clock=Date.now,intervalMs=10000,audit=()=>{}}){
   const bindingsDirectory=path.join(directory,'bindings'),legacyTarget=path.join(directory,'binding.json'),memoryPath=path.join(directory,'sessions.json');
   const target=bid=>{if(!UUID.test(bid))throw Error('invalid_auto_resume_binding');return path.join(bindingsDirectory,bid.toLowerCase()+'.json');};
@@ -100,7 +100,7 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
   }
   let timer=null,inFlight=null,closed=false,processing=null;
   // Why each pending binding is still waiting; kept in memory so status reads never rewrite bindings.
-  const waiting=new Map();
+  const waiting=new Map(),reopened=new Map();
   const allowed=()=>!closed&&isAuthorized()===true;
   /** Move a single-binding file written before concurrent tasks into the per-task folder, once. */
   function migrate(){
@@ -175,13 +175,14 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
       const result=await command('tabs',{timeoutSeconds:25},()=>current(bid,b));
       if(result?.ok!==true)return null;
       const candidates=(result.data.windows||[]).flatMap(w=>w.tabs||[]).filter(t=>t.domain==='chatgpt.com'&&!t.sleeping);
-      const matches=[];
+      const matches=[];let unreadable=false;
       for(const tab of candidates){
         if(!current(bid,b))return null;
         try{
           const reply=await command('js',{tabId:tab.tabId,code:'location.href === '+JSON.stringify(b.url),timeoutSeconds:5,maxChars:1000},()=>current(bid,b));
           if(reply?.ok===true&&reply.data?.json==='true')matches.push(tab.tabId);
-        }catch{/* An unreadable tab cannot provide an exact URL match. */}
+          else if(reply?.ok!==true)unreadable=true;
+        }catch{unreadable=true;/* An unreadable tab cannot provide an exact URL match. */}
       }
       if(!matches.length&&current(bid,b)){
         // The bound chat may be asleep (Memory Saver). Wake sleeping ChatGPT tabs for the next cycle.
@@ -189,6 +190,13 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
         for(const tab of sleeping){
           if(!current(bid,b))break;
           try{await command('keep_awake',{tabId:tab.tabId,timeoutSeconds:10},()=>current(bid,b));}catch{}
+        }
+        // 01.12: another tool navigated the bound tab to a different chat, and the chat was open nowhere
+        // else. When every ChatGPT tab was read, reopen the chat in a background tab (once per 5 minutes).
+        if(!sleeping.length&&!unreadable&&clock()-(reopened.get(bid)??-Infinity)>=REOPEN_INTERVAL&&current(bid,b)){
+          reopened.set(bid,clock());
+          try{const opened=await command('open',{url:b.url,timeoutSeconds:25},()=>current(bid,b));
+            if(opened?.ok===true)try{audit({action:'auto_resume_delivery',outcome:'waiting',stage:'reopening_chat'});}catch{}}catch{}
         }
       }
       if(matches.length!==1||matches[0]===b.tabId||!current(bid,b))return null;
