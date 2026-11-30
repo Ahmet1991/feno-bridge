@@ -101,12 +101,25 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
         const receipts=found.filter(t=>task.sourceSession&&t.receipt);
         if(remembered&&receipts.some(t=>t.url!==remembered)){report(task.taskId,'chat_evidence_conflict');continue;}
         const candidates=remembered?found.filter(t=>t.url===remembered):receipts;
+        // 30.11: Memory Saver had put the remembered chat to sleep, so no task there was ever bound.
+        // Wake the sleeping ChatGPT tabs; the next probe can then read them.
+        if(remembered&&!candidates.length){
+          const sleeping=(tabs.data.windows||[]).flatMap(w=>w.tabs||[]).filter(t=>t.domain==='chatgpt.com'&&t.sleeping).slice(0,4);
+          let woke=0;
+          for(const tab of sleeping){
+            if(!guard())break;
+            try{if((await command('keep_awake',{tabId:tab.tabId,timeoutSeconds:10},guard))?.data?.woke===true)woke++;}catch{}
+          }
+          if(woke){probed.delete(task.taskId);report(task.taskId,'waking_chat');continue;}
+        }
         if(unknown&&!candidates.length){report(task.taskId,'tab_state_unknown');continue;}
         if(candidates.length!==1){report(task.taskId,candidates.length?'ambiguous_chat':remembered?'remembered_chat_unavailable':'no_chat_evidence');continue;}
         if(resume.hasBinding(task.taskId)){report(task.taskId,'binding_exists');continue;}
         if(!guard())continue;
         const {tabId,url}=candidates[0];resume.arm({taskId:task.taskId,tabId,url,confirmed:true,followConversation:false,automatic:true,allowEnded:true});
         try{audit({action:'auto_resume_auto_arm',outcome:'armed'});}catch{}
+        // Keep the bound chat from being discarded before the result arrives.
+        try{await command('keep_awake',{tabId,timeoutSeconds:10},guard);}catch{}
       }catch{report(task.taskId,'arm_unavailable');}
     }
   }

@@ -115,3 +115,34 @@ test('compiled native executable handles framed messages and creates a restricte
     assert.equal((await background).ok,true);
   }finally{if(host){host.stdin.end();await new Promise(resolve=>{if(host.exitCode!==null)resolve();else{host.once('exit',resolve);setTimeout(()=>host.kill(),1500).unref();}});}broker.close();}
 });
+test('Auto Resume commands queue for their one slot instead of failing busy',async()=>{
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'chrome-broker-queue-'));
+  const files={ensurePrivateDirectory(){},readPrivateFile:p=>fs.readFileSync(p),writePrivateAtomic:(p,b)=>fs.writeFileSync(p,b),removePrivateFile:p=>fs.unlinkSync(p)};
+  const b=createChromeBroker({version:'5.1.19',directory,files,isAuthorized:()=>true,audit(){},clock:()=>1000});
+  try{
+    await b.start();
+    const {port,token}=JSON.parse(fs.readFileSync(path.join(directory,descriptorName),'utf8'));
+    const post=async(endpoint,body)=>(await fetch('http://127.0.0.1:'+port+endpoint,{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body)})).json();
+    const session=crypto.randomUUID(),poll=()=>post('/poll',{session,version:'5.1.19'});
+    await poll();assert.equal(b.status().enabled,true);
+    const next=async()=>{for(let i=0;i<50;i++){const c=await poll();if(c.type==='command')return c;await new Promise(r=>setTimeout(r,10));}throw Error('no command');};
+    // The delivery loop holds the slot; the armer's tab listing and wake request wait behind it.
+    const first=b.autoResumeCommand('js',{tabId:7,code:'x',timeoutSeconds:5},()=>true);
+    const second=b.autoResumeCommand('tabs',{timeoutSeconds:5},()=>true);
+    const third=b.autoResumeCommand('keep_awake',{tabId:7,timeoutSeconds:5},()=>true);
+    let c=await next();assert.equal(c.action,'js');
+    assert.equal((await poll()).type,'idle');
+    await post('/result',{session,id:c.id,ok:true,data:{json:'1'}});assert.equal((await first).ok,true);
+    c=await next();assert.equal(c.action,'tabs');await post('/result',{session,id:c.id,ok:true,data:{windows:[]}});
+    assert.equal((await second).ok,true);
+    c=await next();assert.equal(c.action,'keep_awake');assert.equal(c.lane,'auto-resume');await post('/result',{session,id:c.id,ok:true,data:{woke:true}});
+    assert.equal((await third).data.woke,true);
+    // A request whose guard fails while it waits never reaches Chrome.
+    let allowed=true;const held=b.autoResumeCommand('js',{tabId:7,code:'x',timeoutSeconds:5},()=>true);
+    const dropped=b.autoResumeCommand('js',{tabId:8,code:'y',timeoutSeconds:5},()=>allowed);
+    c=await next();allowed=false;await post('/result',{session,id:c.id,ok:true,data:{json:'1'}});await held;
+    assert.equal((await dropped).code,'pc_access_denied');assert.equal((await poll()).type,'idle');
+    // keep_awake is internal to Auto Resume; the MCP command route does not accept it.
+    assert.equal((await post('/command',{action:'keep_awake',args:{tabId:7}})).code,'pc_invalid_argument');
+  }finally{b.close();fs.rmSync(directory,{recursive:true,force:true});}
+});

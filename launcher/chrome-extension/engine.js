@@ -267,6 +267,15 @@ export function createChromeEngine(chrome,{idleMs=15000,captureMs=1300,recordIdl
     }
     const id=a.tabId,t=await tab(id),domain=new URL(t.url).hostname;
     touch(id);
+    if(action==='keep_awake'){
+      // Auto Resume only: Memory Saver must not discard the chat a task reports to. A discarded
+      // tab holds no live page, so reloading it loses nothing; a frozen one is left alone.
+      if(domain!=='chatgpt.com')reject('Yalnız ChatGPT sekmesi uyanık tutulur.');
+      await wait(chrome.tabs.update(id,{autoDiscardable:false}));check();
+      const woke=t.discarded===true;
+      if(woke){invalidate(id);await wait(chrome.tabs.reload(id));}
+      return {ok:true,domain,woke};
+    }
     if(action==='close'){
       const canClose=async t=>{if(t.pinned)reject('Sabitlenmiş sekme kapatılamaz.');
         if((await wait(chrome.tabs.query({windowId:t.windowId}))).length<=1)reject('Pencerenin son sekmesi kapatılamaz.');

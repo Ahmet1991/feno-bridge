@@ -145,3 +145,21 @@ test('tabs lists a chat open in an installed Chrome app window (28.11)',async()=
     assert.ok(listed.some(w=>w.windowId===1));
   }finally{await engine.disconnect();}
 });
+test('keep_awake protects a ChatGPT tab from discarding and reloads only a discarded one',async()=>{
+  const {engine,chrome,tabs}=await fixture();
+  const updates=[],reloads=[];
+  chrome.tabs.update=async(id,o)=>{updates.push([id,o]);return Object.assign(tabs.get(id),o);};
+  chrome.tabs.reload=async id=>{reloads.push(id);delete tabs.get(id).discarded;};
+  try{
+    await assert.rejects(engine.run('keep_awake',{tabId:1}),/pc_chrome_rejected/);
+    assert.deepEqual(updates,[]);
+    tabs.get(1).url='https://chatgpt.com/c/22222222-3333-4444-8555-666666666666';
+    tabs.get(1).frozen=true;
+    assert.deepEqual(await engine.run('keep_awake',{tabId:1}),{ok:true,domain:'chatgpt.com',woke:false});
+    assert.deepEqual(reloads,[]);delete tabs.get(1).frozen;
+    tabs.get(1).discarded=true;
+    assert.deepEqual(await engine.run('keep_awake',{tabId:1}),{ok:true,domain:'chatgpt.com',woke:true});
+    assert.deepEqual(reloads,[1]);
+    assert.deepEqual(updates.map(u=>u[1]),[{autoDiscardable:false},{autoDiscardable:false}]);
+  }finally{await engine.disconnect();}
+});

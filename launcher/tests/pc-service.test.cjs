@@ -240,3 +240,38 @@ test('auto arm accepts a project chat and treats the same chat in two tabs as on
   await poll();assert.equal(bindings.length,1);assert.equal(bindings[0].url,url);assert.equal(bindings[0].tabId,1);
   assert.deepEqual(events.at(-1),{action:'auto_resume_auto_arm',outcome:'armed'});
 });
+test('auto arm wakes a sleeping ChatGPT tab when the remembered chat is not awake, then keeps the bound chat awake',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64);
+  const url='https://chatgpt.com/c/22222222-3333-4444-8555-666666666666',other='https://chatgpt.com/c/33333333-4444-4555-8666-777777777777';
+  const events=[],bindings=[],woken=[];let asleep=true,now=10;
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>true,authorized:()=>true,clock:()=>now,audit:e=>events.push(e),
+    resume:{hasBinding:id=>bindings.some(b=>b.taskId===id),followsSession:()=>false,status:()=>null,rememberedConversation:()=>url,arm:b=>bindings.push(b)},
+    command:async(action,args)=>{
+      if(action==='tabs')return {ok:true,data:{windows:[{tabs:[{tabId:1,domain:'chatgpt.com'},{tabId:2,domain:'chatgpt.com',...(asleep?{sleeping:true}:{})},{tabId:3,domain:'example.com',sleeping:true}]}]}};
+      if(action==='keep_awake'){woken.push(args.tabId);const woke=asleep&&args.tabId===2;if(woke)asleep=false;return {ok:true,data:{domain:'chatgpt.com',woke}};}
+      return {ok:true,data:{json:JSON.stringify(args.tabId===1?{url:other,busy:false}:{url,busy:false})}};
+    }});
+  await poll();
+  assert.equal(bindings.length,0);assert.deepEqual(woken,[2]);
+  assert.deepEqual(events.at(-1),{action:'auto_resume_auto_arm',outcome:'skipped',reason:'waking_chat'});
+  // The woken tab is probed on the next heartbeat even inside the slow-poll window.
+  now=200000;await poll();
+  assert.equal(bindings.length,1);assert.equal(bindings[0].tabId,2);assert.equal(bindings[0].url,url);
+  assert.deepEqual(woken,[2,2]);assert.deepEqual(events.at(-1),{action:'auto_resume_auto_arm',outcome:'armed'});
+});
+test('auto arm reports the remembered chat as unavailable when no sleeping tab could be woken',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64);
+  const url='https://chatgpt.com/c/22222222-3333-4444-8555-666666666666',other='https://chatgpt.com/c/33333333-4444-4555-8666-777777777777';
+  const events=[],woken=[];
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>true,authorized:()=>true,clock:()=>10,audit:e=>events.push(e),
+    resume:{hasBinding:()=>false,followsSession:()=>false,status:()=>null,rememberedConversation:()=>url,arm:()=>assert.fail('must not arm')},
+    command:async(action,args)=>{
+      if(action==='tabs')return {ok:true,data:{windows:[{tabs:[{tabId:1,domain:'chatgpt.com'},{tabId:2,domain:'chatgpt.com',sleeping:true}]}]}};
+      if(action==='keep_awake'){woken.push(args.tabId);return {ok:true,data:{domain:'chatgpt.com',woke:false}};}
+      return {ok:true,data:{json:JSON.stringify({url:other,busy:false})}};
+    }});
+  await poll();
+  assert.deepEqual(woken,[2]);assert.equal(events.at(-1).reason,'remembered_chat_unavailable');
+});
