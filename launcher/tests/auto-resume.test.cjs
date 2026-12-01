@@ -9,7 +9,7 @@ function fixture(t){
   const reads=[];const files={readPrivateFile:p=>{reads.push(p);return fs.readFileSync(p);},assertPrivatePath(){},ensurePrivateDirectory:p=>fs.mkdirSync(p,{recursive:true}),writePrivateAtomic:(p,v)=>{fs.writeFileSync(p+'.tmp',v);fs.renameSync(p+'.tmp',p);}};
   let record={taskId,title:'test task',state:'running',pid:123,startedAt:1,updatedAt:2,endedAt:null,subagentsStarted:3,timeoutMinutes:45};
   fs.writeFileSync(taskPath,JSON.stringify(record));
-  let authorized=true,inspect='ready',send='clicked',verify='observed',commands=[],tabs=[7],brokenTabs=[],sleepingTabs=[],now=10;const wakes=[],opens=[];
+  let authorized=true,inspect='ready',send='clicked',verify='observed',commands=[],tabs=[7],brokenTabs=[],sleepingTabs=[],now=10;const wakes=[],opens=[];let inspectSize;
   const options={files,directory,taskDirectory,isAuthorized:()=>authorized,clock:()=>now,intervalMs:20,command:async(action,args)=>{
     if(action==='tabs')return {ok:true,data:{windows:[{tabs:[...tabs.map(tabId=>({tabId,domain:'chatgpt.com'})),...sleepingTabs.map(tabId=>({tabId,domain:'chatgpt.com',sleeping:true}))]}]}};
     if(action==='open'){opens.push(args.url);return {ok:true,data:{tabId:11,domain:'chatgpt.com'}};}
@@ -24,7 +24,7 @@ function fixture(t){
     commands.push(payload);
     if(payload.phase==='send'&&send==='throw')throw Error('lost response');
     const value=v=>typeof v==='function'?v():v;
-    return {ok:true,data:{json:JSON.stringify({state:payload.phase==='inspect'?value(inspect):payload.phase==='prepare'?'prepared':payload.phase==='send'?send:value(verify)})}};
+    return {ok:true,data:{json:JSON.stringify({state:payload.phase==='inspect'?value(inspect):payload.phase==='prepare'?'prepared':payload.phase==='send'?send:value(verify),...(payload.phase==='inspect'&&inspectSize!==undefined?{size:inspectSize}:{})})}};
   }};
   const instances=[];const make=()=>{const s=createAutoResume(options);instances.push(s);return s;};
   t.after(()=>{instances.forEach(s=>s.close());fs.rmSync(root,{recursive:true,force:true});});
@@ -36,7 +36,7 @@ function fixture(t){
       fs.writeFileSync(target,JSON.stringify({...record,taskId,sourceSession,state:'completed',startedAt,updatedAt:startedAt+1,endedAt:startedAt+1}));},
     setClock:value=>now=value,
     complete:(state='completed',resultSeenAt)=>{record={...record,state,endedAt:3,...(resultSeenAt===undefined?{}:{resultSeenAt})};fs.writeFileSync(taskPath,JSON.stringify(record));},
-    setAuthorized:v=>authorized=v,setInspect:v=>inspect=v,setSend:v=>send=v,setVerify:v=>verify=v,setTabs:v=>tabs=v,setBrokenTabs:v=>brokenTabs=v,setSleepingTabs:v=>sleepingTabs=v,wakes,opens,reads};
+    setAuthorized:v=>authorized=v,setInspect:v=>inspect=v,setSend:v=>send=v,setVerify:v=>verify=v,setTabs:v=>tabs=v,setBrokenTabs:v=>brokenTabs=v,setSleepingTabs:v=>sleepingTabs=v,setInspectSize:v=>inspectSize=v,wakes,opens,reads};
 }
 test('only the automatic armer binds a task that already ended unseen, and the result is then delivered',async t=>{
   const f=fixture(t),s=f.make();f.setSource(sourceSession);f.complete('failed');
@@ -346,4 +346,21 @@ test('an unchanged binding is served from memory instead of a helper read each t
   // A change on disk is read again.
   f.saveBinding({...f.binding(),delivery:'disabled'});
   assert.equal(s.status().delivery,'disabled');assert.equal(bindingReads(),before+1);
+});
+test('a very long chat is asked to save its status and suggest a new chat, and the same notice is resent unchanged',async t=>{
+  const f=fixture(t),s=f.make();f.arm(s);f.complete();f.setInspectSize(300000);f.setSend('throw');f.setVerify('unconfirmed');
+  await s.run();
+  const first=f.commands.find(x=>x.phase==='prepare');
+  assert.match(first.message,/Bu sohbet çok uzadı/);assert.equal(f.binding().longChat,true);
+  // The uncertain send is finished with exactly the same text, so the exact-draft check still matches.
+  f.setSend('clicked');let verifies=0;f.setVerify(()=>++verifies>1?'observed':'unconfirmed');
+  await s.run();
+  const sends=f.commands.filter(x=>x.phase==='send');
+  assert.equal(sends.at(-1).message,first.message);assert.equal(s.status().delivery,'delivered');
+});
+test('a chat of ordinary length gets the notice without the long-chat note',async t=>{
+  const f=fixture(t),s=f.make();f.arm(s);f.complete();f.setInspectSize(40000);
+  await s.run();
+  assert.doesNotMatch(f.commands.find(x=>x.phase==='send').message,/çok uzadı/);
+  assert.equal(f.binding().longChat,undefined);
 });

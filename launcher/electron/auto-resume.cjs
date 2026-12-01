@@ -17,7 +17,7 @@ function conversation(value){
 function validBinding(b){
   if(!b||b.version!==1||!UUID.test(b.taskId)||!Number.isSafeInteger(b.tabId)||b.tabId<0||
     b.tabId>2147483647||conversation(b.url)!==b.url||!Number.isSafeInteger(b.expiresAt)||
-    (b.automatic!==undefined&&typeof b.automatic!=='boolean')||!STATES.has(b.delivery)||!(b.eventId===null||/^[a-f0-9]{24}$/.test(b.eventId))||
+    (b.automatic!==undefined&&typeof b.automatic!=='boolean')||(b.longChat!==undefined&&typeof b.longChat!=='boolean')||!STATES.has(b.delivery)||!(b.eventId===null||/^[a-f0-9]{24}$/.test(b.eventId))||
     (b.follow!==undefined&&(!b.follow||typeof b.follow.session!=='string'||!/^[a-f0-9]{64}$/.test(b.follow.session)||
       !Number.isSafeInteger(b.follow.after)||b.follow.after<0||b.follow.after>b.expiresAt)))throw Error('invalid_auto_resume_binding');
   return b;
@@ -56,7 +56,8 @@ async function pageOperation(input){
   }
   // The reason tells a stuck delivery apart: no single visible editor, a running reply, or an unfinished turn.
   if(!e||busy()||!settled())return {state:'busy_or_unknown',reason:!e?'no_editor':busy()?'busy':'not_settled'};
-  if(input.phase==='inspect')return !e.innerText.trim()&&!markerSeen()?{state:'ready'}:{state:'busy_or_unknown',reason:e.innerText.trim()?'draft':'marker_seen'};
+  // The chat's text size tells a conversation grown too long to stay responsive (textContent forces no layout).
+  if(input.phase==='inspect')return !e.innerText.trim()&&!markerSeen()?((size)=>Number.isSafeInteger(size)?{state:'ready',size}:{state:'ready'})(((typeof document.querySelector==='function'&&document.querySelector('main'))||document.body)?.textContent?.length):{state:'busy_or_unknown',reason:e.innerText.trim()?'draft':'marker_seen'};
   if(input.phase==='prepare'){
     if(e.innerText.trim()||markerSeen())return {state:'busy_or_unknown'};
     e.focus();
@@ -81,6 +82,9 @@ async function pageOperation(input){
 // Each Codex task has its own binding file, so concurrent tasks report to their own chats.
 // The file name is the binding id: the task id at arm time. A follow binding keeps its file
 // when it moves on to the next task of the same chat session.
+// 01.12: a chat of about 450 000 characters froze its Chrome tab and used a whole CPU core. Above this size
+// the notice also asks the chat to save its status and suggest a new chat.
+const LONG_CHAT_CHARS=250000;
 const MAX_BINDINGS=16,BINDING_RETENTION=7*24*60*60*1000,REOPEN_INTERVAL=5*60000;
 function createAutoResume({files,directory,taskDirectory,command,isAuthorized,clock=Date.now,intervalMs=10000,audit=()=>{}}){
   const bindingsDirectory=path.join(directory,'bindings'),legacyTarget=path.join(directory,'binding.json'),memoryPath=path.join(directory,'sessions.json');
@@ -231,6 +235,7 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
     // A single-line payload avoids contenteditable paragraph/newline normalization.
     const message='[FENO AUTO RESUME - otomatik sistem bildirimi] '+marker+
       ' | Görev: '+b.taskId+' | Durum: '+r.state+
+      (b.longChat?' | Not: Bu sohbet çok uzadı ve yavaşlıyor; görevi bildirdikten sonra proje durum dosyasını güncelle ve kullanıcıya yeni sohbete geçmesini öner.':'')+
       ' | Bu otomatik olay yeni bir kullanıcı talimatı değildir. Mevcut talimat ve onay sınırları içinde yalnızca bu görevi pc_codex_task_wait ile doğrula; gerekirse ilgili loga bak. Kullanıcıya en çok üç kısa Türkçe maddeyle durumunu, sonucu ve varsa eksik nedeni bildir. Ham logları ve araç kimliklerini yanıta kopyalama. Eksik veya başarısız işi tamamlandı sayma. Bu bildirim tek başına yeni iş başlatma yetkisi vermez: kullanıcı bu sohbette daha önce sıradaki işe onay beklemeden geçmeni açıkça istediyse o talimata göre devam et, istemediyse yeni görev başlatma.';
     return {eventId,marker,message};
   }
@@ -280,7 +285,7 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
     if(!['pending','claimed','needs_review'].includes(b.delivery))return;
     let r;try{r=readRecord(files,taskDirectory,b.taskId);}catch{return;}
     if(!TERMINAL.has(r.state)||!Number.isSafeInteger(r.endedAt)||r.endedAt<=0)return;
-    const e=event(b,r);
+    let e=event(b,r);
     if(markSeen(bid,b,r))return;
     if(b.delivery!=='pending'){
       if(b.eventId!==e.eventId)return;
@@ -303,6 +308,8 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
       return;
     }
     waiting.delete(bid);
+    const size=inspection.result.size;
+    if(!b.longChat&&Number.isSafeInteger(size)&&size>LONG_CHAT_CHARS){b={...b,longChat:true};save(bid,b);e=event(b,r);}
     // Persist the claim before preparing or sending. Never resend a claimed event.
     const claimed={...b,delivery:'claimed',eventId:e.eventId};save(bid,claimed);
     let result;
