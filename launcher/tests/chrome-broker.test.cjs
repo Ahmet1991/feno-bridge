@@ -158,6 +158,9 @@ test('Auto Resume may open only a ChatGPT conversation',async()=>{
     await poll();
     for(const url of ['https://evil.example/c/22222222-3333-4444-8555-666666666666','https://chatgpt.com/settings','http://chatgpt.com/c/22222222-3333-4444-8555-666666666666'])
       assert.equal((await b.autoResumeCommand('open',{url},()=>true)).code,'pc_access_denied');
+    // A project page may be opened but never navigated to; a user tab is never closed.
+    assert.equal((await b.autoResumeCommand('navigate',{tabId:9,url:'https://chatgpt.com/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793/project'},()=>true)).code,'pc_access_denied');
+    assert.equal((await b.autoResumeCommand('close',{tabId:9,userTab:true},()=>true)).code,'pc_access_denied');
     const url='https://chatgpt.com/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793-yigit-home-perde-hali/c/22222222-3333-4444-8555-666666666666';
     const opening=b.autoResumeCommand('open',{url,timeoutSeconds:5},()=>true);
     let c;for(let i=0;i<50;i++){c=await poll();if(c.type==='command')break;await new Promise(r=>setTimeout(r,10));}
