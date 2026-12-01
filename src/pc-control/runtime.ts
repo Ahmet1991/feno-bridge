@@ -48,7 +48,7 @@ export function createDefaultPcRuntime(){
   }
   const codexTasks=files&&userSid&&configured&&process.platform==='win32'&&profileId==='pc2-normal'?
     createCodexTaskManager({
-      directory:layout.directory,files,
+      directory:layout.directory,files,resumeAfterRestart:true,
       acquireLock:target=>require('../../launcher/electron/private-acl-native.cjs').acquireExclusivePrivateFile(target,userSid),
       health:async()=>{
         try{const config=loadConfig();
