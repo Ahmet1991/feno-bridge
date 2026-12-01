@@ -24,7 +24,9 @@ test("the full verification gate audits launcher dependencies", () => {
   // (^3/^5/^9/^10) accept. It is reached only through electron-builder > @electron/asar at build time.
   // GHSA-c859-jr93-m5j4 (01.12): minimatch.escape(), fixed only after 11.0.7; the same build-time consumers
   // accept no 11.x, and the launcher never escapes user input with it.
-  assert.equal(manifest.scripts.audit, "bun audit --ignore=GHSA-hp3w-g68c-fv3c --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-c859-jr93-m5j4");
+  // GHSA-25mm-r35j-6hgm (02.12): node-tar UnpackSync can hang after a failing entry; fixed only in 8.x, which
+  // app-builder-lib (^7) does not accept. It unpacks only our own build inputs at packaging time.
+  assert.equal(manifest.scripts.audit, "bun audit --ignore=GHSA-hp3w-g68c-fv3c --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-c859-jr93-m5j4 --ignore=GHSA-25mm-r35j-6hgm");
   assert.equal(repositoryManifest.scripts["launcher:audit"], "bun run --cwd launcher audit");
   assert.match(verify, /await run\(\["run", "launcher:audit"\]\);/);
 });
