@@ -364,3 +364,50 @@ test('a chat of ordinary length gets the notice without the long-chat note',asyn
   assert.doesNotMatch(f.commands.find(x=>x.phase==='send').message,/çok uzadı/);
   assert.equal(f.binding().longChat,undefined);
 });
+function handoverFixture(t){
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'feno-handover-')),directory=path.join(root,'resume'),taskDirectory=path.join(root,'tasks');
+  const chat='https://chatgpt.com/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793-yigit-home-perde-hali/c/22222222-3333-4444-8555-666666666666';
+  const fresh='https://chatgpt.com/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793-yigit-home-perde-hali/c/33333333-4444-4555-8666-777777777777';
+  const id='11111111-2222-4333-8444-555555555555',session='a'.repeat(64);
+  const files={readPrivateFile:p=>fs.readFileSync(p),assertPrivatePath(){},ensurePrivateDirectory:p=>fs.mkdirSync(p,{recursive:true}),writePrivateAtomic:(p,v)=>{fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,v);}};
+  const task=(state)=>{fs.mkdirSync(path.join(taskDirectory,id),{recursive:true});fs.writeFileSync(path.join(taskDirectory,id,'state.json'),JSON.stringify({taskId:id,title:'t',state,pid:null,startedAt:1,updatedAt:2,endedAt:state==='running'?null:3,subagentsStarted:0,sourceSession:session}));};
+  task('completed');
+  fs.mkdirSync(path.join(directory,'bindings'),{recursive:true});
+  fs.writeFileSync(path.join(directory,'sessions.json'),JSON.stringify([{session,url:chat,at:5}]));
+  fs.writeFileSync(path.join(directory,'bindings',id+'.json'),JSON.stringify({version:1,taskId:id,tabId:7,url:chat,expiresAt:10*3600000,delivery:'delivered',eventId:'a'.repeat(24),automatic:true,longChat:true}));
+  let now=10,ready=false;const calls=[];
+  const s=createAutoResume({files,directory,taskDirectory,isAuthorized:()=>true,clock:()=>now,intervalMs:20,command:async(action,args)=>{
+    calls.push(action);
+    if(action==='open'){assert.equal(args.url,'https://chatgpt.com/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793/project');return {ok:true,data:{tabId:9}};}
+    if(args.code.includes('handoverSend')){calls.push('message:'+JSON.parse(args.code.slice(args.code.lastIndexOf(')(')+2,-1)).message);return {ok:true,data:{json:JSON.stringify({state:'sent',url:fresh})}};}
+    return {ok:true,data:{json:JSON.stringify({url:chat,ready})}};
+  }});
+  t.after(()=>{s.close();fs.rmSync(root,{recursive:true,force:true});});
+  const binding=()=>JSON.parse(fs.readFileSync(path.join(directory,'bindings',id+'.json'),'utf8'));
+  return {s,calls,binding,task,chat,fresh,setReady:v=>ready=v,setClock:v=>now=v,handovers:()=>JSON.parse(fs.readFileSync(path.join(directory,'handovers.json'),'utf8'))};
+}
+test('a long chat that answers DEVIR_HAZIR is handed over once to a new chat in the same project',async t=>{
+  const f=handoverFixture(t);
+  await f.s.run();
+  assert.equal(f.binding().handover,'waiting');assert.ok(!f.calls.includes('open'));
+  f.setReady(true);await f.s.run();
+  assert.equal(f.calls.filter(c=>c==='open').length,1);
+  const message=f.calls.find(c=>c.startsWith('message:'));
+  assert.match(message,/FENO DEVİR/);assert.ok(message.includes(f.chat));assert.match(message,/kaldığın yerden onay beklemeden devam et/);
+  assert.equal(f.binding().handover,'done');assert.equal(f.binding().handoverUrl,f.fresh);
+  assert.deepEqual(f.handovers(),[f.chat]);
+  await f.s.run();assert.equal(f.calls.filter(c=>c==='open').length,1);
+});
+test('a long chat is not handed over while one of its Codex tasks still runs, and gives up after an hour',async t=>{
+  const f=handoverFixture(t);f.setReady(true);f.task('running');
+  await f.s.run();await f.s.run();
+  assert.ok(!f.calls.includes('open'));assert.equal(f.binding().handover,'waiting');
+  f.setClock(10+60*60000+1);await f.s.run();
+  assert.equal(f.binding().handover,'failed');assert.ok(!f.calls.includes('open'));
+});
+test('the notice of a long chat asks for the handover word',async t=>{
+  const f=fixture(t),s=f.make();f.arm(s);f.complete();f.setInspectSize(300000);
+  await s.run();
+  const message=f.commands.find(x=>x.phase==='send').message;
+  assert.match(message,/DEVIR_HAZIR/);assert.match(message,/yeni Codex görevi başlatma/);
+});
