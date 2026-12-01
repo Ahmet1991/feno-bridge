@@ -37,6 +37,7 @@
     "vite": "^6.4.5"
   },
   "overrides": {
+    "cross-spawn": "7.1.2",
     "@xmldom/xmldom": "0.8.15",
     "fast-uri": "3.1.9",
     "http-cache-semantics": "4.3.0",
