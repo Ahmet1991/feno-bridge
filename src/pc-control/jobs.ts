@@ -15,7 +15,7 @@ export type PcJobState='queued'|'running'|'succeeded'|'failed'|'cancelled'|'time
 export type PcCommandSpec={command:string;args:readonly string[];usesEmulator:boolean;allowGuiBreakaway?:boolean;stdinFile?:string};
 export type PcTerminalAudit={at:number;projectRoot:string;purpose:string;commandHash:string};
 const KINDS=new Set<PcJobKind>(['typecheck','unit-tests','android-build','playback-smoke']);
-const MAX_TIMEOUT=10*60*1000,HISTORY_TTL=60*60*1000;
+const MAX_TIMEOUT=10*60*1000,HISTORY_TTL=60*60*1000,MAX_JOBS=100,FREED_JOBS=10;
 
 export type PcJobResourceOptions={fullAccessTerminalSlots?:number;maxActiveJobs?:number;terminalWaitMs?:number};
 // Parallel Feno tasks share one full-access grant, so two terminal slots made the third task fail at
@@ -183,7 +183,13 @@ export function createPcJobManager(options:PcJobManagerOptions){
     if(retiring)throw new PcAccessDeniedError();const duration=timeout(terminal,requestedSeconds),spec=override??specs[kind];
     if(!spec||typeof spec.command!=='string'||!spec.command||spec.command.includes('\0')||!Array.isArray(spec.args)||spec.args.some(a=>typeof a!=='string'||a.includes('\0'))||typeof spec.usesEmulator!=='boolean')throw new PcAccessDeniedError();
     for(const [id,job] of jobs)if(job.closed&&clock()-job.createdAt>HISTORY_TTL)jobs.delete(id);
-    if(jobs.size>=100)throw new PcOperationError('pc_job_history_full');
+    // 01.12: a busy chat ran 100 commands within the hour and every new one failed. Drop the oldest
+    // finished jobs first; only 100 jobs still open refuse a new one.
+    if(jobs.size>=MAX_JOBS){
+      const finished=[...jobs].filter(([,job])=>job.closed).sort((x,y)=>x[1].createdAt-y[1].createdAt);
+      for(const [id] of finished){if(jobs.size<MAX_JOBS-FREED_JOBS)break;jobs.delete(id);}
+    }
+    if(jobs.size>=MAX_JOBS)throw new PcOperationError('pc_job_history_full');
     const full=terminal&&authorizer.assert('jobs').fullAccess===true;
     // Terminals wait briefly for a slot (and for another grant's lease) instead of failing at once.
     const deadline=performance.now()+(terminal?resources.terminalWaitMs:0);
