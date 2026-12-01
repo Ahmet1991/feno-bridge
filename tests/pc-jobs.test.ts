@@ -310,3 +310,16 @@ windowsTest('a queued terminal starts once a retiring terminal frees the only sl
   await retiring;await until(()=>d.manager.activeJobCount()===0);
   expect(d.manager.pcJobStatus(jobId,d.authorizer)).toEqual({state:'succeeded',exitCode:0});
 });
+windowsTest('a full history drops the oldest finished jobs instead of refusing new ones',async()=>{
+  const c=await setup('exit');const ids:string[]=[];
+  for(let i=0;i<100;i++){
+    const {jobId}=await c.manager.startPcJob({kind:'unit-tests',projectRoot:c.root},c.authorizer);ids.push(jobId);
+    await until(()=>c.manager.activeJobCount()===0);
+  }
+  // The 101st job within the hour starts; the oldest finished jobs make room.
+  const {jobId}=await c.manager.startPcJob({kind:'unit-tests',projectRoot:c.root},c.authorizer);
+  await until(()=>c.manager.activeJobCount()===0);
+  expect(c.manager.pcJobStatus(jobId,c.authorizer).state).toBe('failed');
+  expect(()=>c.manager.pcJobStatus(ids[0]!,c.authorizer)).toThrow();
+  expect(c.manager.pcJobStatus(ids[99]!,c.authorizer).state).toBe('failed');
+},120000);
