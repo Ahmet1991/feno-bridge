@@ -22,7 +22,9 @@ test("the full verification gate audits launcher dependencies", () => {
   // only through @electron/get > global-agent > roarr, the logger of a build-time downloader.
   // GHSA-g3hv-75wg-m249 (03.11): minimatch is fixed only in 11.x, which none of its consumers
   // (^3/^5/^9/^10) accept. It is reached only through electron-builder > @electron/asar at build time.
-  assert.equal(manifest.scripts.audit, "bun audit --ignore=GHSA-hp3w-g68c-fv3c --ignore=GHSA-g3hv-75wg-m249");
+  // GHSA-c859-jr93-m5j4 (01.12): minimatch.escape(), fixed only after 11.0.7; the same build-time consumers
+  // accept no 11.x, and the launcher never escapes user input with it.
+  assert.equal(manifest.scripts.audit, "bun audit --ignore=GHSA-hp3w-g68c-fv3c --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-c859-jr93-m5j4");
   assert.equal(repositoryManifest.scripts["launcher:audit"], "bun run --cwd launcher audit");
   assert.match(verify, /await run\(\["run", "launcher:audit"\]\);/);
 });
