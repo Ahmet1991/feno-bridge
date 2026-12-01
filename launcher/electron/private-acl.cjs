@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync,spawn } = require('node:child_process');
+const ASYNC_HELPER_TIMEOUT_MS=10000;
 const {resolveElectronHelper,resolveRuntimeHelper}=require('./private-acl-location.cjs');
 
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -62,7 +63,9 @@ async function nativeAsyncImpl(request,options={}){
     let finished=false,output='',size=0;
     const child=spawn(executable,[helper],{windowsHide:true,shell:false,stdio:['pipe','pipe','ignore']});
     const fail=error=>{if(finished)return;finished=true;clearTimeout(timer);reject(error);};
-    const timer=setTimeout(()=>{child.kill();fail(transient('ETIMEDOUT'));},3000);
+    // 01.12: heartbeat writes on a loaded PC took over 3 s and three in a row suspended access. The async
+    // path blocks nothing, so it waits longer; the synchronous one keeps its short limit.
+    const timer=setTimeout(()=>{child.kill();fail(transient('ETIMEDOUT'));},ASYNC_HELPER_TIMEOUT_MS);
     child.on('error',error=>fail(['ETIMEDOUT','EBUSY','EAGAIN','EACCES','EPERM'].includes(error.code)?transient(error.code):deny()));
     child.stdout.on('data',chunk=>{size+=chunk.length;if(size>4*1024*1024){child.kill();fail(deny());}else output+=chunk.toString('utf8');});
     child.on('close',code=>{

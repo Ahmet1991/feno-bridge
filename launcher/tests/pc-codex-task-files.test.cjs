@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{randomUUID}=require('node:crypto');
-const {codexTaskDirectory,readRecord,runningRecords,requestCancel,pendingApprovals,respond}=require('../electron/pc-codex-task-files.cjs');
+const {codexTaskDirectory,readRecord,records,runningRecords,requestCancel,pendingApprovals,respond}=require('../electron/pc-codex-task-files.cjs');
 const {RuntimeSupervisor}=require('../electron/runtime-supervisor.cjs');
 test('activity accepts fresh live running task, excludes stale, dead, reused PID and terminal records',()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'pc-codex-activity-')),directory=codexTaskDirectory(root),now=Date.now();
@@ -66,8 +66,30 @@ test('activity reads task history in one protected batch and approvals only read
     fs.writeFileSync(requestPath,JSON.stringify(request));
     assert.deepEqual(runningRecords(files,directory,now).map(r=>r.taskId),[live]);
     assert.deepEqual(reads,[]);
-    assert.deepEqual(batches.map(batch=>batch.length),[33]);
+    assert.deepEqual(batches.map(batch=>batch.length),[32]);
     assert.deepEqual(pendingApprovals(files,directory,now),[request]);
-    assert.deepEqual(reads,[path.join(directory,pending,'state.json'),requestPath]);
+    // The queued record was read in the batch above and is unchanged, so only the request file is read.
+    assert.deepEqual(reads,[requestPath]);
+    // Listing again reads nothing: unchanged records come from memory and the directory check is reused.
+    runningRecords(files,directory,now);assert.equal(batches.length,1);
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+test('a changed task record is read again and a removed one is dropped from memory',()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'pc-codex-cache-'));
+  const directory=codexTaskDirectory(root),now=Date.now(),batches=[];let asserts=0;
+  const files={assertPrivatePath(){asserts++;},inspectProcess:()=>({state:'alive',startTime:'live'}),
+    readPrivateFile:target=>fs.readFileSync(target),
+    readPrivateFiles(targets){batches.push(targets.length);return targets.map(target=>fs.existsSync(target)?fs.readFileSync(target):null);}};
+  const taskId=randomUUID(),folder=path.join(directory,taskId),target=path.join(folder,'state.json');
+  const write=state=>fs.writeFileSync(target,JSON.stringify({taskId,title:'fixture',state,pid:2,pidStartedAt:'live',startedAt:now-1000,updatedAt:now,endedAt:state==='running'?null:now,subagentsStarted:0}));
+  try{
+    fs.mkdirSync(folder,{recursive:true});write('running');
+    assert.equal(records(files,directory)[0].state,'running');
+    write('completed');
+    assert.equal(records(files,directory)[0].state,'completed');
+    assert.deepEqual(batches,[1,1]);
+    fs.rmSync(folder,{recursive:true,force:true});
+    assert.deepEqual(records(files,directory),[]);
+    assert.ok(asserts>=1&&asserts<=3);
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
