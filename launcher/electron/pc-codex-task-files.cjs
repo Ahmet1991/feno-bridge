@@ -7,8 +7,20 @@ const taskPath=(directory,id,name)=>{
   return path.join(directory,id,name);
 };
 const readJson=(files,target)=>JSON.parse(files.readPrivateFile(target,16384).toString('utf8'));
+// 01.12: every private read and directory check starts a verifying helper process, and the launcher's
+// 2 s heartbeat listed and read every task record that way, blocking its main thread for seconds on a
+// loaded PC. A record whose file is unchanged (same size and times) is served from memory, the task
+// directory is re-verified when it changes or once a minute, and a live process is re-inspected every 10 s.
+const caches=new WeakMap(),DIRECTORY_CHECK_MS=60000,PROCESS_CHECK_MS=10000;
+function cacheFor(files){let c=caches.get(files);if(!c){c={directories:new Map(),records:new Map(),processes:new Map()};caches.set(files,c);}return c;}
+const signature=st=>st.size+':'+st.mtimeMs+':'+st.ctimeMs+':'+st.ino;
+function statSignature(target){try{return signature(fs.statSync(target));}catch{return null;}}
 function readRecord(files,directory,id){
-  return validateRecord(readJson(files,taskPath(directory,id,'state.json')),id);
+  const target=taskPath(directory,id,'state.json'),c=cacheFor(files),sig=statSignature(target),hit=c.records.get(target);
+  if(sig&&hit&&hit.sig===sig)return validateRecord(JSON.parse(hit.json),id);
+  const record=validateRecord(readJson(files,target),id);
+  if(sig)c.records.set(target,{sig,json:JSON.stringify(record)});
+  return record;
 }
 function validateRecord(r,id){
   if(r.taskId!==id||typeof r.title!=='string'||r.title.length<1||r.title.length>80
@@ -27,24 +39,41 @@ function validateRecord(r,id){
 }
 function taskIds(files,directory){
   if(!fs.existsSync(directory))return [];
-  files.assertPrivatePath(directory,{directory:true});
+  const c=cacheFor(files),sig=statSignature(directory),hit=c.directories.get(directory),now=Date.now();
+  if(!sig||!hit||hit.sig!==sig||now<hit.at||now-hit.at>=DIRECTORY_CHECK_MS){
+    files.assertPrivatePath(directory,{directory:true});c.directories.set(directory,{sig,at:now});
+  }
   return fs.readdirSync(directory,{withFileTypes:true}).filter(e=>e.isDirectory()&&UUID.test(e.name)).map(e=>e.name);
 }
 function records(files,directory){
-  const ids=taskIds(files,directory);
+  const ids=taskIds(files,directory),c=cacheFor(files);
+  const targets=ids.map(id=>taskPath(directory,id,'state.json')),sigs=targets.map(statSignature);
+  for(const key of c.records.keys())if(key.startsWith(directory)&&!targets.includes(key))c.records.delete(key);
+  // A folder without a state file (still being created) has nothing to read.
+  const stale=ids.map((id,i)=>i).filter(i=>sigs[i]&&c.records.get(targets[i])?.sig!==sigs[i]);
   // Keep task history from blocking the launcher's consent heartbeat with a helper process per record.
-  const batch=files.readPrivateFiles?.(ids.map(id=>taskPath(directory,id,'state.json')),16384);
-  return ids.flatMap((id,index)=>{
+  const batch=stale.length&&files.readPrivateFiles?files.readPrivateFiles(stale.map(i=>targets[i]),16384):null;
+  stale.forEach((i,k)=>{
     try{
-      if(!batch)return [readRecord(files,directory,id)];
-      return batch[index]===null?[]:[validateRecord(JSON.parse(batch[index].toString('utf8')),id)];
-    }catch{return [];}
+      const record=batch?(batch[k]===null?null:validateRecord(JSON.parse(batch[k].toString('utf8')),ids[i])):readRecord(files,directory,ids[i]);
+      if(record&&sigs[i])c.records.set(targets[i],{sig:sigs[i],json:JSON.stringify(record)});
+      else c.records.delete(targets[i]);
+    }catch{c.records.delete(targets[i]);}
+  });
+  return ids.flatMap((id,i)=>{
+    const hit=c.records.get(targets[i]);
+    try{return hit&&hit.sig===sigs[i]?[validateRecord(JSON.parse(hit.json),id)]:[];}catch{return [];}
   });
 }
 function runningRecords(files,directory,now=Date.now()){
   return records(files,directory).filter(r=>{
     if(r.state!=='running'||r.pid===null||r.updatedAt>now||now-r.updatedAt>=45000)return false;
-    try{const p=files.inspectProcess(r.pid);return p.state==='alive'&&(!r.pidStartedAt||r.pidStartedAt===p.startTime);}catch{return false;}
+    try{
+      const c=cacheFor(files),key=r.pid+':'+(r.pidStartedAt??''),hit=c.processes.get(key);
+      const p=hit&&now>=hit.at&&now-hit.at<PROCESS_CHECK_MS?hit.process:files.inspectProcess(r.pid);
+      if(p.state==='alive')c.processes.set(key,{at:hit&&hit.process===p?hit.at:now,process:p});else c.processes.delete(key);
+      return p.state==='alive'&&(!r.pidStartedAt||r.pidStartedAt===p.startTime);
+    }catch{return false;}
   });
 }
 function requestCancel(files,directory,id,now=Date.now()){
