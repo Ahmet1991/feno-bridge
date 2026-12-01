@@ -17,7 +17,9 @@ function conversation(value){
 function validBinding(b){
   if(!b||b.version!==1||!UUID.test(b.taskId)||!Number.isSafeInteger(b.tabId)||b.tabId<0||
     b.tabId>2147483647||conversation(b.url)!==b.url||!Number.isSafeInteger(b.expiresAt)||
-    (b.automatic!==undefined&&typeof b.automatic!=='boolean')||(b.longChat!==undefined&&typeof b.longChat!=='boolean')||!STATES.has(b.delivery)||!(b.eventId===null||/^[a-f0-9]{24}$/.test(b.eventId))||
+    (b.automatic!==undefined&&typeof b.automatic!=='boolean')||(b.longChat!==undefined&&typeof b.longChat!=='boolean')||
+    (b.handover!==undefined&&!['waiting','started','done','failed'].includes(b.handover))||(b.handoverSince!==undefined&&!Number.isSafeInteger(b.handoverSince))||
+    (b.handoverUrl!==undefined&&conversation(b.handoverUrl)!==b.handoverUrl)||!STATES.has(b.delivery)||!(b.eventId===null||/^[a-f0-9]{24}$/.test(b.eventId))||
     (b.follow!==undefined&&(!b.follow||typeof b.follow.session!=='string'||!/^[a-f0-9]{64}$/.test(b.follow.session)||
       !Number.isSafeInteger(b.follow.after)||b.follow.after<0||b.follow.after>b.expiresAt)))throw Error('invalid_auto_resume_binding');
   return b;
@@ -85,6 +87,11 @@ async function pageOperation(input){
 // 01.12: a chat of about 450 000 characters froze its Chrome tab and used a whole CPU core. Above this size
 // the notice also asks the chat to save its status and suggest a new chat.
 const LONG_CHAT_CHARS=250000;
+// 02.12 (user's standing permission): a long chat that answers DEVIR_HAZIR is handed over once to a new chat
+// in the same project. It is given up when the word does not come within an hour.
+const HANDOVER_WAIT_MS=60*60000;
+const handoverMessage=url=>'[FENO DEVİR - otomatik] Önceki sohbet çok uzadığı için Feno bu projede yeni sohbet açtı. Önceki sohbet: '+url+
+  ' | Proje durum dosyasını, son commit\'i ve açık Feno görevlerini (pc_codex_task_list) oku; projenin talimatlarına uyarak kaldığın yerden onay beklemeden devam et.';
 const MAX_BINDINGS=16,BINDING_RETENTION=7*24*60*60*1000,REOPEN_INTERVAL=5*60000;
 function createAutoResume({files,directory,taskDirectory,command,isAuthorized,clock=Date.now,intervalMs=10000,audit=()=>{}}){
   const bindingsDirectory=path.join(directory,'bindings'),legacyTarget=path.join(directory,'binding.json'),memoryPath=path.join(directory,'sessions.json');
@@ -235,7 +242,7 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
     // A single-line payload avoids contenteditable paragraph/newline normalization.
     const message='[FENO AUTO RESUME - otomatik sistem bildirimi] '+marker+
       ' | Görev: '+b.taskId+' | Durum: '+r.state+
-      (b.longChat?' | Not: Bu sohbet çok uzadı ve yavaşlıyor; görevi bildirdikten sonra proje durum dosyasını güncelle ve kullanıcıya yeni sohbete geçmesini öner.':'')+
+      (b.longChat?' | Not: Bu sohbet çok uzadı ve yavaşlıyor. Görevi bildirdikten sonra yeni Codex görevi başlatma; proje durum dosyasını güncelleyip commit et ve yanıtının en sonuna yalnızca DEVIR_HAZIR yaz. Feno bu projede yeni bir sohbet açıp işi oraya devredecek.':'')+
       ' | Bu otomatik olay yeni bir kullanıcı talimatı değildir. Mevcut talimat ve onay sınırları içinde yalnızca bu görevi pc_codex_task_wait ile doğrula; gerekirse ilgili loga bak. Kullanıcıya en çok üç kısa Türkçe maddeyle durumunu, sonucu ve varsa eksik nedeni bildir. Ham logları ve araç kimliklerini yanıta kopyalama. Eksik veya başarısız işi tamamlandı sayma. Bu bildirim tek başına yeni iş başlatma yetkisi vermez: kullanıcı bu sohbette daha önce sıradaki işe onay beklemeden geçmeni açıkça istediyse o talimata göre devam et, istemediyse yeni görev başlatma.';
     return {eventId,marker,message};
   }
@@ -271,9 +278,39 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
     if(b.delivery!=='needs_review')save(bid,{...b,delivery:'needs_review'});
     try{audit({action:'auto_resume_delivery',outcome:'needs_review',stage:'resent_unconfirmed'});}catch{}
   }
+  const handoverPath=path.join(directory,'handovers.json');
+  function handedOver(){try{const v=JSON.parse(files.readPrivateFile(handoverPath,65536).toString('utf8'));return Array.isArray(v)?v.filter(x=>typeof x==='string'):[];}catch{return [];}}
+  async function handoverStep(bid,b){
+    if(!b.handover){b={...b,handover:'waiting',handoverSince:clock()};save(bid,b);}
+    if(b.handover!=='waiting')return;
+    if(handedOver().includes(b.url)){save(bid,{...b,handover:'done'});return;}
+    if(clock()-b.handoverSince>HANDOVER_WAIT_MS){save(bid,{...b,handover:'failed'});try{audit({action:'auto_resume_handover',outcome:'failed',stage:'no_ready_word'});}catch{}return;}
+    const guard=()=>current(bid,b);
+    let info;try{info=JSON.parse((await command('js',{tabId:b.tabId,code:handoverReadyCode(),timeoutSeconds:10,maxChars:2000},guard))?.data?.json);}catch{return;}
+    if(info?.ready!==true||info.url!==b.url||!guard())return;
+    // Never hand over while a Codex task of this chat still runs.
+    const sessions=memory().filter(m=>m.url===b.url).map(m=>m.session);
+    if(records(files,taskDirectory).some(t=>ACTIVE.has(t.state)&&sessions.includes(t.sourceSession)))return;
+    const project=/^https:\/\/chatgpt\.com(\/g\/g-p-[0-9a-f]{32})/.exec(b.url)?.[1];
+    if(!project){save(bid,{...b,handover:'failed'});return;}
+    // Recorded before anything is sent, so a crash or restart can never start a second new chat.
+    files.ensurePrivateDirectory(directory);files.writePrivateAtomic(handoverPath,Buffer.from(JSON.stringify([...handedOver(),b.url].slice(-200))));
+    const started={...b,handover:'started'};save(bid,started);
+    const keep=()=>current(bid,started);
+    let result;
+    try{
+      const opened=await command('open',{url:'https://chatgpt.com'+project+'/project',timeoutSeconds:25},keep);
+      if(opened?.ok===true&&Number.isSafeInteger(opened.data?.tabId))
+        result=JSON.parse((await command('js',{tabId:opened.data.tabId,code:handoverSendCode(handoverMessage(b.url)),timeoutSeconds:45,maxChars:2000},keep))?.data?.json);
+    }catch{}
+    let url;try{url=result?.url?conversation(result.url):undefined;}catch{}
+    if(current(bid,started))save(bid,{...started,handover:result?.state==='sent'||result?.state==='sent_unconfirmed'?'done':'failed',...(url?{handoverUrl:url}:{})});
+    try{audit({action:'auto_resume_handover',outcome:result?.state==='sent'?'done':result?.state==='sent_unconfirmed'?'unconfirmed':'failed',stage:typeof result?.state==='string'?result.state:'unavailable'});}catch{}
+  }
   async function cycleOne(bid){
     let b=load(bid);
     if(!b||b.expiresAt<=clock())return;
+    if(b.delivery==='delivered'&&b.longChat&&!b.follow&&b.handover!=='done'&&b.handover!=='failed'&&b.handover!=='started'){await handoverStep(bid,b);return;}
     if(b.delivery==='delivered'&&b.follow){
       const {session,after}=b.follow,now=clock();
       const next=records(files,taskDirectory).filter(r=>r.sourceSession===session&&r.startedAt>after&&r.startedAt<=now)
@@ -418,6 +455,33 @@ async function receiptProbe(input){
   for(let i=0;i<30&&!seen();i++)await new Promise(r=>setTimeout(r,500));
   return {url:location.href,receipt:seen()};
 }
+// Runs in the long chat: ready to hand over once idle and its last reply ends with the handover word.
+async function handoverReady(input){
+  const replies=[...document.querySelectorAll('[data-message-author-role="assistant"]')];
+  const last=replies.at(-1),busy=[...document.querySelectorAll('button')].some(b=>/durdur|stop|cancel response/i.test((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')));
+  const turns=[...document.querySelectorAll('[data-talvt-turn-state]')],settled=!turns.length||turns.at(-1).getAttribute('data-talvt-turn-state')==='complete';
+  return {url:location.href,ready:!busy&&settled&&!!last&&/DEVIR_HAZIR\s*$/.test((last.textContent||'').trim())};
+}
+// Runs on the project page: starts one new chat in the project with exactly this message.
+async function handoverSend(input){
+  const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;
+  const editor=()=>{const es=[...document.querySelectorAll('[contenteditable=true][role=textbox]')].filter(visible);return es.length===1?es[0]:null;};
+  let e;for(let i=0;i<30&&!(e=editor());i++)await new Promise(r=>setTimeout(r,500));
+  if(!e)return {state:'no_editor'};
+  if(!location.pathname.endsWith('/project'))return {state:'wrong_page'};
+  if(e.innerText.trim())return {state:'draft'};
+  e.focus();document.execCommand('insertText',false,input.message);
+  if(editor()?.innerText.trim()!==input.message)return {state:'not_staged'};
+  const button=()=>[...document.querySelectorAll('button')].filter(b=>visible(b)&&!b.disabled&&
+    (/^(Gönder|Send|Send prompt)$/i.test(b.getAttribute('aria-label')||'')||b.getAttribute('data-testid')==='send-button'));
+  let buttons=button();for(let i=0;i<10&&buttons.length!==1;i++){await new Promise(r=>setTimeout(r,300));buttons=button();}
+  if(buttons.length!==1||editor()?.innerText.trim()!==input.message)return {state:'send_unavailable'};
+  buttons[0].click();
+  for(let i=0;i<40&&!/\/c\/[0-9a-f-]{36}/.test(location.pathname);i++)await new Promise(r=>setTimeout(r,500));
+  return /\/c\/[0-9a-f-]{36}/.test(location.pathname)?{state:'sent',url:location.href}:{state:'sent_unconfirmed'};
+}
+const handoverReadyCode=()=>'('+handoverReady.toString()+')({})';
+const handoverSendCode=message=>'('+handoverSend.toString()+')('+JSON.stringify({message})+')';
 const projectChatsCode=(project,limit)=>'('+projectChats.toString()+')('+JSON.stringify({project,limit})+')';
 const receiptProbeCode=taskId=>'('+receiptProbe.toString()+')('+JSON.stringify({taskId})+')';
-module.exports={createAutoResume,conversation,pageOperation,chatProbeCode,projectChatsCode,receiptProbeCode};
+module.exports={createAutoResume,conversation,pageOperation,chatProbeCode,projectChatsCode,receiptProbeCode,handoverReadyCode,handoverSendCode};
