@@ -125,9 +125,13 @@ function createChromeBroker({version,directory,files,isAuthorized,audit=()=>{},c
     // The delivery loop and the auto-armer share this one slot. A second command used to fail at
     // once with pc_chrome_busy (30.11: read as "Chrome unavailable" and as a lost send), so they queue.
     autoResumeCommand(action,args,guard){
-      if(!['tabs','js','keep_awake','open'].includes(action)||typeof guard!=='function')return Promise.resolve(error('pc_access_denied'));
-      // Auto Resume opens only a ChatGPT conversation it already remembers for the task's chat.
-      if(action==='open'&&!(typeof args?.url==='string'&&/^https:\/\/chatgpt\.com\/(?:g\/[A-Za-z0-9-]{1,200}\/)?c\/[0-9a-f-]{36}$/.test(args.url)))return Promise.resolve(error('pc_access_denied'));
+      if(!['tabs','js','keep_awake','open','navigate','close'].includes(action)||typeof guard!=='function')return Promise.resolve(error('pc_access_denied'));
+      // Auto Resume opens or navigates only to a ChatGPT conversation or project page, and closes only
+      // a tab it opened itself (the extension refuses any other tab without userTab).
+      const chat=/^https:\/\/chatgpt\.com\/(?:g\/[A-Za-z0-9-]{1,200}\/)?c\/[0-9a-f-]{36}$/,project=/^https:\/\/chatgpt\.com\/g\/g-p-[0-9a-f]{32}\/project$/;
+      if(action==='open'&&!(typeof args?.url==='string'&&(chat.test(args.url)||project.test(args.url))))return Promise.resolve(error('pc_access_denied'));
+      if(action==='navigate'&&!(typeof args?.url==='string'&&chat.test(args.url)))return Promise.resolve(error('pc_access_denied'));
+      if(action==='close'&&args?.userTab===true)return Promise.resolve(error('pc_access_denied'));
       const run=autoResumeQueue.then(()=>guardAllows(guard)?submit(action,args,{guard,lane:'auto-resume'}):error('pc_access_denied'));
       autoResumeQueue=run.catch(()=>{});
       return run;

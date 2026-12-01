@@ -12,7 +12,7 @@ const {createPcDevRetirementStore}=require('./pc-dev-retirement.cjs');
 const {pcRuntimePaths}=require('./pc-runtime-paths.cjs');
 const {createChromeBroker}=require('./chrome-broker.cjs');
 const {codexTaskDirectory,records:taskRecords,runningRecords,requestCancel,pendingApprovals,respond}=require('./pc-codex-task-files.cjs');
-const {createAutoResume,conversation,chatProbeCode}=require('./auto-resume.cjs');
+const {createAutoResume,conversation,chatProbeCode,projectChatsCode,receiptProbeCode}=require('./auto-resume.cjs');
 const deny=()=>new Error('pc_access_denied');
 async function listWindowsFixedDrives(){
   if(process.platform!=='win32')throw deny();
@@ -68,8 +68,11 @@ const AUTO_ARM_TABS_TIMEOUT_S=25,AUTO_ARM_PROBE_TIMEOUT_S=10;
 // The remembered chat may not be open in Chrome at all (used from the ChatGPT app). Open it in a
 // background tab, at most once per task per this interval, so its notice still arrives.
 const AUTO_ARM_OPEN_INTERVAL_MS=5*60000;
+// A chat started on another device is open in no tab and no chat is remembered for it. Look through the
+// newest chats of the recently used projects in one background tab, at most once per task per interval.
+const AUTO_ARM_DISCOVER_INTERVAL_MS=3*60000,AUTO_ARM_DISCOVER_CHATS=3;
 function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,authorized,resume,command,clock=Date.now,audit=()=>{}}){
-  let pending;const reasons=new Map(),probed=new Map(),opened=new Map();
+  let pending;const reasons=new Map(),probed=new Map(),opened=new Map(),discovered=new Map();
   // Reading the task records starts a helper process; guards ask often (the broker re-checks a pending
   // command twice a second), so a guard reuses the list read at most 2 s ago. Each poll reads afresh.
   let memo={at:-Infinity,list:[]};
@@ -79,12 +82,36 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
     const list=[...live,...endedTasks().filter(t=>!ids.has(t.taskId))];memo={at:t,list};return list;
   }
   function report(taskId,reason){if(reasons.get(taskId)===reason)return;reasons.set(taskId,reason);try{audit({action:'auto_resume_auto_arm',outcome:'skipped',reason});}catch{}}
+  async function discover(task,guard,known){
+    for(const project of resume.recentProjects?.()||[]){
+      if(!guard())return null;
+      let tabId;
+      try{const r=await command('open',{url:'https://chatgpt.com'+project+'/project',timeoutSeconds:AUTO_ARM_TABS_TIMEOUT_S},guard);if(r?.ok===true&&Number.isSafeInteger(r.data?.tabId))tabId=r.data.tabId;}catch{}
+      if(tabId===undefined)continue;
+      let keep=false;
+      try{
+        let chats=[];
+        try{const r=await command('js',{tabId,code:projectChatsCode(project,AUTO_ARM_DISCOVER_CHATS),timeoutSeconds:20,maxChars:4000},guard);chats=JSON.parse(r?.data?.json??'[]');}catch{}
+        for(const url of Array.isArray(chats)?chats:[]){
+          if(!guard())break;
+          let target;try{target=conversation(url);}catch{continue;}
+          if(known.some(k=>k.slice(-36)===target.slice(-36)))continue;
+          try{if((await command('navigate',{tabId,url:target,timeoutSeconds:20},guard))?.ok!==true)continue;}catch{continue;}
+          let info;try{info=JSON.parse((await command('js',{tabId,code:receiptProbeCode(task.taskId),timeoutSeconds:25,maxChars:1000},guard))?.data?.json);}catch{continue;}
+          let found;try{found=conversation(info?.url);}catch{continue;}
+          if(info?.receipt===true&&found===info.url){keep=true;return {tabId,url:found};}
+        }
+      }finally{if(!keep)try{await command('close',{tabId,timeoutSeconds:10},guard);}catch{}}
+    }
+    return null;
+  }
   async function poll(){
     if(!enabled()||!authorized())return;
     const tasks=candidates(true);
     for(const id of reasons.keys())if(!tasks.some(t=>t.taskId===id))reasons.delete(id);
     for(const id of probed.keys())if(!tasks.some(t=>t.taskId===id))probed.delete(id);
     for(const id of opened.keys())if(!tasks.some(t=>t.taskId===id))opened.delete(id);
+    for(const id of discovered.keys())if(!tasks.some(t=>t.taskId===id))discovered.delete(id);
     for(const task of tasks){
       const now=clock();
       // Concurrent tasks each get their own binding; only this task's own binding stops a new one.
@@ -130,6 +157,16 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
             try{
               if((await command('open',{url:remembered,timeoutSeconds:AUTO_ARM_TABS_TIMEOUT_S},guard))?.ok===true){probed.delete(task.taskId);report(task.taskId,'opening_chat');continue;}
             }catch{}
+          }
+        }
+        if(!remembered&&!candidates.length&&!unknown&&task.sourceSession&&now-(discovered.get(task.taskId)??-Infinity)>=AUTO_ARM_DISCOVER_INTERVAL_MS&&guard()){
+          discovered.set(task.taskId,now);
+          const hit=await discover(task,guard,found.map(t=>t.url));
+          if(hit&&guard()&&!resume.hasBinding(task.taskId)){
+            resume.arm({taskId:task.taskId,tabId:hit.tabId,url:hit.url,confirmed:true,followConversation:false,automatic:true,allowEnded:true});
+            try{audit({action:'auto_resume_auto_arm',outcome:'armed',stage:'discovered'});}catch{}
+            try{await command('keep_awake',{tabId:hit.tabId,timeoutSeconds:10},guard);}catch{}
+            continue;
           }
         }
         if(unknown&&!candidates.length){report(task.taskId,'tab_state_unknown');continue;}

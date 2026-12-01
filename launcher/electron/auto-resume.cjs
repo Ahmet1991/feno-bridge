@@ -356,6 +356,12 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
   return {
     // Only call from trusted launcher UI or the authorized internal heartbeat.
     rememberedConversation(session){return memory().find(r=>r.session===session)?.url;},
+    /** Projects of the chats remembered lately, newest first, as '/g/g-p-<id>' paths. */
+    recentProjects(limit=3){
+      const out=[];
+      for(const r of memory()){const m=/^https:\/\/chatgpt\.com(\/g\/g-p-[0-9a-f]{32})/.exec(r.url);if(m&&!out.includes(m[1]))out.push(m[1]);}
+      return out.slice(0,limit);
+    },
     followsSession(session){return !!session&&list().some(({binding:b})=>b.follow?.session===session&&b.expiresAt>clock()&&b.delivery!=='disabled');},
     /** True when this task already has a binding that was not disabled. */
     hasBinding(taskId){return list().some(({binding:b})=>b.taskId===taskId&&b.delivery!=='disabled'&&b.expiresAt>clock());},
@@ -390,4 +396,21 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
   };
 }
 const chatProbeCode=taskId=>'('+pageOperation.toString()+')('+JSON.stringify({phase:'probe',taskId})+')';
-module.exports={createAutoResume,conversation,pageOperation,chatProbeCode};
+// Runs on a ChatGPT project page: the project's newest conversation links, newest first.
+async function projectChats(input){
+  const pick=()=>[...new Set([...document.querySelectorAll('main a[href*="/c/"]')].map(a=>a.getAttribute('href'))
+    .filter(h=>typeof h==='string'&&h.startsWith(input.project+'/c/')))].slice(0,input.limit);
+  for(let i=0;i<24&&!pick().length;i++)await new Promise(r=>setTimeout(r,500));
+  return pick().map(h=>'https://chatgpt.com'+h);
+}
+// Runs on a conversation page: waits for its replies, then reports whether one carries the task receipt.
+async function receiptProbe(input){
+  const norm=t=>(t??'').toLowerCase().replace(/[*`]/g,'').replace(/[\s:]+/g,' ');
+  const needle='feno_gorev '+input.taskId.toLowerCase();
+  const seen=()=>[...document.querySelectorAll('[data-message-author-role="assistant"]')].some(m=>norm(m.textContent).includes(needle));
+  for(let i=0;i<30&&!seen();i++)await new Promise(r=>setTimeout(r,500));
+  return {url:location.href,receipt:seen()};
+}
+const projectChatsCode=(project,limit)=>'('+projectChats.toString()+')('+JSON.stringify({project,limit})+')';
+const receiptProbeCode=taskId=>'('+receiptProbe.toString()+')('+JSON.stringify({taskId})+')';
+module.exports={createAutoResume,conversation,pageOperation,chatProbeCode,projectChatsCode,receiptProbeCode};

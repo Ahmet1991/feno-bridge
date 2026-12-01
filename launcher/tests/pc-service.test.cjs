@@ -300,3 +300,47 @@ test('auto arm opens the remembered chat in a background tab when it is not open
   assert.equal(bindings.length,1);assert.equal(bindings[0].tabId,9);assert.equal(bindings[0].url,url);
   assert.ok(timeouts.every(t=>t===25));
 });
+test('a chat started elsewhere is found through its project page and bound to the tab that shows the receipt',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64);
+  const project='/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793',open='https://chatgpt.com/c/33333333-4444-4555-8666-777777777777';
+  const older='https://chatgpt.com'+project+'/c/44444444-5555-4666-8777-888888888888',newest='https://chatgpt.com'+project+'/c/22222222-3333-4444-8555-666666666666';
+  const events=[],bindings=[],calls=[];let page=null;
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>true,authorized:()=>true,clock:()=>10,audit:e=>events.push(e),
+    resume:{hasBinding:id=>bindings.some(b=>b.taskId===id),followsSession:()=>false,status:()=>null,rememberedConversation:()=>undefined,recentProjects:()=>[project],arm:b=>bindings.push(b)},
+    command:async(action,args)=>{
+      calls.push(action+(args.url?' '+args.url:''));
+      if(action==='tabs')return {ok:true,data:{windows:[{tabs:[{tabId:1,domain:'chatgpt.com'}]}]}};
+      if(action==='open'){page=args.url;return {ok:true,data:{tabId:9,domain:'chatgpt.com'}};}
+      if(action==='navigate'){page=args.url;return {ok:true,data:{domain:'chatgpt.com'}};}
+      if(action==='close'||action==='keep_awake')return {ok:true,data:{}};
+      if(args.tabId===1)return {ok:true,data:{json:JSON.stringify({url:open,busy:false,receipt:false})}};
+      if(page.endsWith('/project'))return {ok:true,data:{json:JSON.stringify([newest,older])}};
+      return {ok:true,data:{json:JSON.stringify({url:page,receipt:page===older})}};
+    }});
+  await poll();
+  assert.equal(bindings.length,1);assert.equal(bindings[0].tabId,9);assert.equal(bindings[0].url,older);
+  assert.ok(calls.includes('open https://chatgpt.com'+project+'/project'));
+  assert.ok(!calls.includes('close'),'the tab showing the chat stays open');
+  assert.deepEqual(events.at(-1),{action:'auto_resume_auto_arm',outcome:'armed',stage:'discovered'});
+});
+test('discovery closes its tab when no recent chat carries the receipt and waits before trying again',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64),project='/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793';
+  const chat='https://chatgpt.com'+project+'/c/22222222-3333-4444-8555-666666666666';
+  const calls=[];let now=10;
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>true,authorized:()=>true,clock:()=>now,
+    resume:{hasBinding:()=>false,followsSession:()=>false,status:()=>null,rememberedConversation:()=>undefined,recentProjects:()=>[project],arm:()=>assert.fail('must not arm')},
+    command:async(action,args)=>{
+      calls.push(action);
+      if(action==='tabs')return {ok:true,data:{windows:[{tabs:[]}]}};
+      if(action==='open')return {ok:true,data:{tabId:9}};
+      if(action==='navigate'||action==='close')return {ok:true,data:{}};
+      if(args.code.includes('projectChats'))return {ok:true,data:{json:JSON.stringify([chat])}};
+      return {ok:true,data:{json:JSON.stringify({url:chat,receipt:false})}};
+    }});
+  await poll();
+  assert.deepEqual(calls,['tabs','open','js','navigate','js','close']);
+  now=60000;await poll();assert.equal(calls.filter(c=>c==='open').length,1);
+  now=200000;await poll();assert.equal(calls.filter(c=>c==='open').length,2);
+});
