@@ -17,7 +17,7 @@ export type CodexTaskEffort='high'|'medium'|'light';
 export interface CodexTaskRecord {
   taskId:string;title:string;state:CodexTaskState;pid:number|null;
   startedAt:number;updatedAt:number;endedAt:number|null;subagentsStarted:number;
-  pidStartedAt?:string;logFirstCursor?:number;error?:string;sessionId?:string;attempts?:number;sourceSession?:string;resultSeenAt?:number;timeoutMinutes?:number;
+  pidStartedAt?:string;logFirstCursor?:number;effort?:CodexTaskEffort;maxSubagents?:number;error?:string;sessionId?:string;attempts?:number;restartResumes?:number;sourceSession?:string;resultSeenAt?:number;timeoutMinutes?:number;
   /** Absent on records written before concurrent tasks; such a record conflicts with every project. */
   projectRoot?:string;
 }
@@ -29,6 +29,10 @@ const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const RETENTION_MS=7*24*60*60*1000,FINAL_BYTES=32*1024,LOG_BYTES=2*1024*1024;
 // Match the Windows launcher startup allowance documented in KURULUM.md.
 const MAX_CONNECTION_RESUMES=3,RECOVERY_POLL_MS=5000,RECOVERY_TIMEOUT_MS=280000;
+// 01.12: every Feno update restarted the core and ended running tasks as interrupted, so the chats had to
+// start them again from scratch. A task with a Codex session that a restart stopped within this window
+// continues in the same session instead, at most twice.
+const MAX_RESTART_RESUMES=2,RESTART_RESUME_WINDOW_MS=15*60000,RESTART_HEALTH_WAIT_MS=180000;
 const COMPLETE_STATUS='FENO_DURUM: TAMAM',INCOMPLETE_STATUS='FENO_DURUM: EKSIK',WAIT_STATUS='FENO_DURUM: BEKLE';
 const TASK_WAIT_POLL_MS=30000;
 const STATE_WRITE_GRACE_MS=60000;
@@ -40,6 +44,7 @@ function sameProjectRoot(a:string,b:string){
   return norm(a)===norm(b);
 }
 const CONNECTION_RESUME='Bağlantı koptu. Doğrulanan adımları ve sonucu belirsiz yan etkili işlemleri tekrarlamadan kaldığın yerden devam et.';
+const RESTART_RESUME='Feno köprüsü yeniden başlatıldı ve görev kısa süre durdu. Doğrulanan adımları ve sonucu belirsiz yan etkili işlemleri tekrarlamadan kaldığın yerden devam et.';
 const COMPLETION_RESUME='Görev bitmedi. Kaldığın yerden devam et ve eksikleri tamamla. İzin, kullanıcı kararı veya kapsam nedeniyle bitiremiyorsan sınırları koru ve eksik sonucu bildir.';
 // The resumed model only sees its own Feno task id in these texts. Without it, the 28.11 A15 task
 // queried its own running task, saw "running" and answered BEKLE until the deadline.
@@ -159,6 +164,8 @@ type PrivateFiles={
   inspectProcess(pid:number):{state:string;startTime?:string};
 };
 type TaskOptions={
+  /** Continue tasks a restart stopped in their own Codex session (the core runtime turns this on). */
+  resumeAfterRestart?:boolean;restartHealthWaitMs?:number;restartHealthPollMs?:number;
   directory:string;files:PrivateFiles;acquireLock:(path:string)=>{close():void};
   health:()=>Promise<boolean>;activeTabs:()=>Promise<number|null>;
   executable:()=>CodexExecutable|undefined;catalog:(executable:CodexExecutable)=>unknown|Promise<unknown>;
@@ -227,6 +234,11 @@ export function createCodexTaskManager(options:TaskOptions){
     if(!held)return true;
     held.close();return false;
   }
+  const restartPending=new Set<string>();
+  function restartResumable(r:CodexTaskRecord){
+    return !!r.sessionId&&UUID.test(r.sessionId)&&!!r.projectRoot&&(r.restartResumes??0)<MAX_RESTART_RESUMES
+      &&clock()>=r.updatedAt&&clock()-r.updatedAt<RESTART_RESUME_WINDOW_MS;
+  }
   function recover(){
     for(const r of all()){
       if(running(r)){
@@ -234,6 +246,7 @@ export function createCodexTaskManager(options:TaskOptions){
         if(lockHeld(r.taskId))continue;
         const process=r.pid===null?{state:'dead'}:files.inspectProcess(r.pid);
         if(process.state==='dead'||(process.state==='alive'&&r.pidStartedAt&&process.startTime&&r.pidStartedAt!==process.startTime)){
+          if(options.resumeAfterRestart&&restartResumable(r)){restartPending.add(r.taskId);continue;}
           const now=clock();save({...r,state:'interrupted',updatedAt:now,endedAt:now,error:'pc_codex_interrupted'});
         }
       }else if(clock()-r.updatedAt>RETENTION_MS&&!(unconfirmed(r)&&lockHeld(r.taskId))){
@@ -242,6 +255,44 @@ export function createCodexTaskManager(options:TaskOptions){
         // Only validated task directories under the protected runtime root are pruned.
         rmSync(directory,{recursive:true,force:true});
       }
+    }
+  }
+  /** Continues tasks a restart stopped, in their own Codex session; any it cannot resume end as interrupted. */
+  async function resumeAfterRestart(){
+    const ids=[...restartPending];restartPending.clear();
+    if(!ids.length)return;
+    const until=performance.now()+(options.restartHealthWaitMs??RESTART_HEALTH_WAIT_MS);
+    while(!await Promise.resolve().then(options.health).catch(()=>false)&&performance.now()<until)await new Promise(r=>setTimeout(r,options.restartHealthPollMs??2000));
+    for(const id of ids){
+      let held:{close():void}|undefined;
+      try{
+        const r=read(id);
+        if(!running(r)||!restartResumable(r)||active.has(id))continue;
+        held=tryLock(runLockPath(id));if(!held)continue;
+        const interrupt=()=>{const now=clock();save({...read(id),state:'interrupted',updatedAt:now,endedAt:now,error:'pc_codex_interrupted'});};
+        const executable=options.executable();
+        if(!executable||!await Promise.resolve().then(options.health).catch(()=>false)){interrupt();continue;}
+        const effort=r.effort??'high',maxSubagents=r.maxSubagents??3;
+        const catalog=filterCodexTaskCatalog(await options.catalog(executable));
+        if(!catalog.models.some(row=>row.slug==='chatgpt-web/'+effort)){interrupt();continue;}
+        const directory=join(folder,id),resultPath=taskPath(id,'son.md');
+        files.writePrivateAtomic(taskPath(id,'devam.md'),Buffer.from(RESTART_RESUME+'\n'+statusInstruction(id)+'\n'));
+        if(withResult(resultPath,lastResultLine)!=null){
+          const previousPath=taskPath(id,'son-onceki.md');
+          if(existsSync(previousPath))files.assertPrivatePath(previousPath);
+          renameSync(resultPath,previousPath);
+        }
+        files.writePrivateAtomic(resultPath,Buffer.from(''));
+        const commandOptions={projectRoot:r.projectRoot!,directory,port:options.port(),effort,maxSubagents,isGitRepo:(options.isGitRepo??isCodexTaskGitRepo)(r.projectRoot!)};
+        // The rest of the original time limit, but never less than ten minutes.
+        const limit=(r.timeoutMinutes??60)*(options.minuteMs??60000),left=Math.max(10*(options.minuteMs??60000),r.startedAt+limit-clock());
+        const record:CodexTaskRecord={...r,state:'queued',pid:null,updatedAt:clock(),endedAt:null,restartResumes:(r.restartResumes??0)+1};
+        delete record.error;delete record.pidStartedAt;save(record);
+        const runHeld=held;held=undefined;
+        void supervise({taskId:id,record,held:runHeld,timeoutMs:left,executable,commandOptions,projectRoot:r.projectRoot!,canResume:()=>true,resumeSession:r.sessionId}).catch(()=>{});
+      }catch{
+        try{const now=clock();const r=read(id);if(running(r))save({...r,state:'interrupted',updatedAt:now,endedAt:now,error:'pc_codex_interrupted'});}catch{/* Retried by recover(). */}
+      }finally{held?.close();}
     }
   }
   /** Concurrent starts wait briefly for the start decision instead of failing at once. */
@@ -265,6 +316,7 @@ export function createCodexTaskManager(options:TaskOptions){
   }
   // A second MCP instance must never repair a task currently owned by another instance.
   try{files.ensurePrivateDirectory(folder);const held=tryLock(startLockPath);if(held)try{recover();}finally{held.close();}}catch{/* Retried under the lock on start. */}
+  const restartResumed=options.resumeAfterRestart&&restartPending.size?resumeAfterRestart().catch(()=>{}):Promise.resolve();
   function flush(a:Active){
     const snapshot=a.log.snapshot();
     files.writePrivateAtomic(taskPath(a.record.taskId,'log.txt'),Buffer.from(snapshot.lines.length?snapshot.lines.join('\n')+'\n':''));
@@ -340,68 +392,12 @@ export function createCodexTaskManager(options:TaskOptions){
       a.resolveDone();
     }
   }
-  async function start(input:CodexTaskInput,guard:()=>void=()=>{},canResume:()=>boolean=()=>{guard();return true;}){
-    const config=validateInput(input);
-    if(!statSync(input.projectRoot).isDirectory())throw new PcAccessDeniedError();
-    for(const a of active.values())if(a.unconfirmed)try{releaseIfExited(a);}catch{/* Still busy. */}
-    const generation=interruptGeneration,interrupted=()=>interruptGeneration!==generation;
-    let notify!:()=>void;const startDone=new Promise<void>(r=>{notify=r;});startsInFlight.add(startDone);
-    let held:{close():void}|undefined,startHeld:{close():void}|undefined;
+  type SuperviseContext={taskId:string;record:CodexTaskRecord;held:{close():void};timeoutMs:number;executable:CodexExecutable;
+    commandOptions:Parameters<typeof buildCodexTaskCommand>[1];projectRoot:string;canResume:()=>boolean;resumeSession?:string};
+  async function supervise(c:SuperviseContext):Promise<CodexTaskRecord['state']>{
+    const {taskId,record,executable,commandOptions,canResume}=c;let held:{close():void}|undefined=c.held;
+    const write=(name:string,data:string)=>files.writePrivateAtomic(taskPath(taskId,name),Buffer.from(data));
     try{
-      // Fail fast before the slow preflight; the decision is repeated under the start lock.
-      assertCapacity(input.projectRoot);
-      if(!await options.health())throw new PcOperationError('pc_codex_route_unavailable');
-      const foundExecutable=options.executable();if(!foundExecutable)throw new PcOperationError('pc_codex_not_installed');
-      const executable:CodexExecutable=foundExecutable;
-      const activeTabs=await options.activeTabs().catch(()=>null);
-      const maxSubagents=codexTaskTabBudget(config.maxSubagents,activeTabs);
-      const catalog=filterCodexTaskCatalog(await options.catalog(executable));
-      if(!catalog.models.some(row=>row.slug==='chatgpt-web/'+config.effort))throw new PcOperationError('pc_codex_route_unavailable');
-      guard();if(interrupted())throw new PcAccessDeniedError();
-      startHeld=await startLock();recover();assertCapacity(input.projectRoot);
-      const taskId=randomUUID(),directory=join(folder,taskId),now=clock();
-      files.ensurePrivateDirectory(directory);
-      held=tryLock(runLockPath(taskId));if(!held)throw new PcOperationError('pc_codex_busy');
-      const write=(name:string,data:string)=>files.writePrivateAtomic(join(directory,name),Buffer.from(data));
-      const deliveryGate=maxSubagents>0?'\nAlt ajan kullanılıyorsa gerçek terminal sonuçlarını bekle. Terminal durumunun completed olması tek başına teslimin eksiksiz olduğunu kanıtlamaz. İstenen çıktıları ve bağımsız denetimleri doğrula. Eksik teslimi yalnız izin, kapsam ve süre elveriyorsa aynı ajanla tamamlat; belirsiz yan etkili işlemleri tekrarlama, ajan sınırını aşma. Doğrulanamayan teslimi eksik olarak bildir. Kullanıcı dosya yazımını istemediyse dosya oluşturma.':'';
-      write('gorev.md',NATIVE2_TASK_HEADING+'\nEn çok '+maxSubagents+' alt ajan kullan. Alt ajanlarda model belirtme.'+deliveryGate+'\n'+statusInstruction(taskId)+'\n\n'+input.prompt);
-      write('models.json',JSON.stringify(catalog));write('log.txt','');write('son.md','');
-      const record:CodexTaskRecord={taskId,title:input.title,state:'queued',pid:null,startedAt:now,updatedAt:now,endedAt:null,subagentsStarted:0,attempts:0,timeoutMinutes:config.timeoutMinutes,
-        projectRoot:input.projectRoot,...(input.sourceSession?{sourceSession:input.sourceSession}:{})};
-      save(record);
-      // The record and its run lock now claim the slot; other starts may decide.
-      startHeld.close();startHeld=undefined;
-      try{
-        if(options.confirmRequired?.()){
-          const timeout=options.approvalTimeoutMs??120000,deadline=performance.now()+timeout;
-          write('approval.request',JSON.stringify({taskId,title:input.title,projectRoot:input.projectRoot,maxSubagents,
-            timeoutMinutes:config.timeoutMinutes,promptPreview:Array.from(input.prompt).slice(0,600).join(''),expiresAt:clock()+timeout}));
-          let approved=false;
-          while(!interrupted()&&performance.now()<deadline){
-            guard();
-            if(existsSync(taskPath(taskId,'cancel.request')))break;
-            if(existsSync(taskPath(taskId,'approval.response'))){
-              const response=JSON.parse(files.readPrivateFile(taskPath(taskId,'approval.response'),4096).toString('utf8'));
-              approved=response.taskId===taskId&&response.approved===true;break;
-            }
-            await new Promise(resolve=>setTimeout(resolve,Math.min(options.approvalPollMs??500,Math.max(1,deadline-performance.now()))));
-          }
-          if(!approved||interrupted()||performance.now()>=deadline)throw new PcOperationError('pc_codex_task_denied');
-        }
-        guard();if(interrupted())throw new PcAccessDeniedError();
-        if(!await options.health())throw new PcOperationError('pc_codex_route_unavailable');
-        guard();if(interrupted())throw new PcAccessDeniedError();
-      }catch(error){
-        const endedAt=clock();save({...record,state:interrupted()?'interrupted':'failed',updatedAt:endedAt,endedAt,error:error instanceof Error?error.message:'pc_codex_task_denied'});throw error;
-      }
-      let commandOptions:Parameters<typeof buildCodexTaskCommand>[1];
-      try{
-        commandOptions={projectRoot:input.projectRoot,directory,port:options.port(),effort:config.effort,maxSubagents,
-          isGitRepo:(options.isGitRepo??isCodexTaskGitRepo)(input.projectRoot)};
-      }catch{
-        const endedAt=clock();save({...record,state:'failed',updatedAt:endedAt,endedAt,error:'pc_codex_start_failed'});
-        return {taskId,state:'failed' as const,maxSubagents,activeTabs};
-      }
       let exhausted=false,lastError='',connectionResumes=0,completionResumed=false;
       let networkBackoffTrace=false,networkBackoffs=0,networkStopped=false;
       const log=createPcJobLog((line,source)=>{
@@ -422,7 +418,7 @@ export function createCodexTaskManager(options:TaskOptions){
         }
       });
       let resolveDone!:()=>void,resolveStopped!:()=>void;
-      const timeout=config.timeoutMinutes*(options.minuteMs??60000);
+      const timeout=c.timeoutMs;
       const a:Active={record,log,lock:held,done:new Promise<void>(r=>{resolveDone=r;}),resolveDone,
         stopped:new Promise<void>(r=>{resolveStopped=r;}),resolveStopped,deadline:performance.now()+timeout};
       active.set(taskId,a);held=undefined;
@@ -491,7 +487,7 @@ export function createCodexTaskManager(options:TaskOptions){
         const spec=buildCodexTaskCommand(executable,{...commandOptions,sessionId});
         exhausted=false;lastError='';networkBackoffTrace=false;networkBackoffs=0;networkStopped=false;
         let child:PcContainedProcess;
-        try{child=(options.spawn??spawnContainedWindowsProcess)(spec,input.projectRoot,log.stdout.write,log.stderr.write);}
+        try{child=(options.spawn??spawnContainedWindowsProcess)(spec,c.projectRoot,log.stdout.write,log.stderr.write);}
         catch{finish(a,'failed','pc_codex_start_failed');return;}
         a.child=child;
         if(sessionId)a.record.attempts=(a.record.attempts??0)+1;
@@ -509,9 +505,9 @@ export function createCodexTaskManager(options:TaskOptions){
 
       a.timeout=setTimeout(()=>{try{requestStop(a,'timed_out');}catch{/* Containment stays held until exit. */}},timeout);
       try{
-        if(checkStop(a)){finish(a,a.stop!);return {taskId,state:a.record.state,maxSubagents,activeTabs};}
-        launch();
-        if(a.record.state!=='running')return {taskId,state:a.record.state,maxSubagents,activeTabs};
+        if(checkStop(a)){finish(a,a.stop!);return a.record.state;}
+        launch(c.resumeSession);
+        if(a.record.state!=='running')return a.record.state;
         let lastFlush=clock(),writeFailedSince:number|undefined;
         a.heartbeat=setInterval(()=>{
           try{
@@ -528,7 +524,75 @@ export function createCodexTaskManager(options:TaskOptions){
           }
         },Math.min(500,options.heartbeatMs??5000));
       }catch(error){requestStop(a,'interrupted');await a.done;throw error;}
-      return {taskId,state:a.record.state,maxSubagents,activeTabs};
+      return a.record.state;
+    }finally{held?.close();}
+  }
+  async function start(input:CodexTaskInput,guard:()=>void=()=>{},canResume:()=>boolean=()=>{guard();return true;}){
+    const config=validateInput(input);
+    if(!statSync(input.projectRoot).isDirectory())throw new PcAccessDeniedError();
+    for(const a of active.values())if(a.unconfirmed)try{releaseIfExited(a);}catch{/* Still busy. */}
+    const generation=interruptGeneration,interrupted=()=>interruptGeneration!==generation;
+    let notify!:()=>void;const startDone=new Promise<void>(r=>{notify=r;});startsInFlight.add(startDone);
+    let held:{close():void}|undefined,startHeld:{close():void}|undefined;
+    try{
+      // Fail fast before the slow preflight; the decision is repeated under the start lock.
+      assertCapacity(input.projectRoot);
+      if(!await options.health())throw new PcOperationError('pc_codex_route_unavailable');
+      const foundExecutable=options.executable();if(!foundExecutable)throw new PcOperationError('pc_codex_not_installed');
+      const executable:CodexExecutable=foundExecutable;
+      const activeTabs=await options.activeTabs().catch(()=>null);
+      const maxSubagents=codexTaskTabBudget(config.maxSubagents,activeTabs);
+      const catalog=filterCodexTaskCatalog(await options.catalog(executable));
+      if(!catalog.models.some(row=>row.slug==='chatgpt-web/'+config.effort))throw new PcOperationError('pc_codex_route_unavailable');
+      guard();if(interrupted())throw new PcAccessDeniedError();
+      startHeld=await startLock();recover();assertCapacity(input.projectRoot);
+      const taskId=randomUUID(),directory=join(folder,taskId),now=clock();
+      files.ensurePrivateDirectory(directory);
+      held=tryLock(runLockPath(taskId));if(!held)throw new PcOperationError('pc_codex_busy');
+      const write=(name:string,data:string)=>files.writePrivateAtomic(join(directory,name),Buffer.from(data));
+      const deliveryGate=maxSubagents>0?'\nAlt ajan kullanılıyorsa gerçek terminal sonuçlarını bekle. Terminal durumunun completed olması tek başına teslimin eksiksiz olduğunu kanıtlamaz. İstenen çıktıları ve bağımsız denetimleri doğrula. Eksik teslimi yalnız izin, kapsam ve süre elveriyorsa aynı ajanla tamamlat; belirsiz yan etkili işlemleri tekrarlama, ajan sınırını aşma. Doğrulanamayan teslimi eksik olarak bildir. Kullanıcı dosya yazımını istemediyse dosya oluşturma.':'';
+      write('gorev.md',NATIVE2_TASK_HEADING+'\nEn çok '+maxSubagents+' alt ajan kullan. Alt ajanlarda model belirtme.'+deliveryGate+'\n'+statusInstruction(taskId)+'\n\n'+input.prompt);
+      write('models.json',JSON.stringify(catalog));write('log.txt','');write('son.md','');
+      const record:CodexTaskRecord={taskId,title:input.title,state:'queued',pid:null,startedAt:now,updatedAt:now,endedAt:null,subagentsStarted:0,attempts:0,timeoutMinutes:config.timeoutMinutes,effort:config.effort,maxSubagents:config.maxSubagents,
+        projectRoot:input.projectRoot,...(input.sourceSession?{sourceSession:input.sourceSession}:{})};
+      save(record);
+      // The record and its run lock now claim the slot; other starts may decide.
+      startHeld.close();startHeld=undefined;
+      try{
+        if(options.confirmRequired?.()){
+          const timeout=options.approvalTimeoutMs??120000,deadline=performance.now()+timeout;
+          write('approval.request',JSON.stringify({taskId,title:input.title,projectRoot:input.projectRoot,maxSubagents,
+            timeoutMinutes:config.timeoutMinutes,promptPreview:Array.from(input.prompt).slice(0,600).join(''),expiresAt:clock()+timeout}));
+          let approved=false;
+          while(!interrupted()&&performance.now()<deadline){
+            guard();
+            if(existsSync(taskPath(taskId,'cancel.request')))break;
+            if(existsSync(taskPath(taskId,'approval.response'))){
+              const response=JSON.parse(files.readPrivateFile(taskPath(taskId,'approval.response'),4096).toString('utf8'));
+              approved=response.taskId===taskId&&response.approved===true;break;
+            }
+            await new Promise(resolve=>setTimeout(resolve,Math.min(options.approvalPollMs??500,Math.max(1,deadline-performance.now()))));
+          }
+          if(!approved||interrupted()||performance.now()>=deadline)throw new PcOperationError('pc_codex_task_denied');
+        }
+        guard();if(interrupted())throw new PcAccessDeniedError();
+        if(!await options.health())throw new PcOperationError('pc_codex_route_unavailable');
+        guard();if(interrupted())throw new PcAccessDeniedError();
+      }catch(error){
+        const endedAt=clock();save({...record,state:interrupted()?'interrupted':'failed',updatedAt:endedAt,endedAt,error:error instanceof Error?error.message:'pc_codex_task_denied'});throw error;
+      }
+      let commandOptions:Parameters<typeof buildCodexTaskCommand>[1];
+      try{
+        commandOptions={projectRoot:input.projectRoot,directory,port:options.port(),effort:config.effort,maxSubagents,
+          isGitRepo:(options.isGitRepo??isCodexTaskGitRepo)(input.projectRoot)};
+      }catch{
+        const endedAt=clock();save({...record,state:'failed',updatedAt:endedAt,endedAt,error:'pc_codex_start_failed'});
+        return {taskId,state:'failed' as const,maxSubagents,activeTabs};
+      }
+      const runHeld=held;
+      held=undefined;
+      const state=await supervise({taskId,record,held:runHeld!,timeoutMs:config.timeoutMinutes*(options.minuteMs??60000),executable,commandOptions,projectRoot:input.projectRoot,canResume});
+      return {taskId,state,maxSubagents,activeTabs};
     }finally{held?.close();startHeld?.close();startsInFlight.delete(startDone);notify();}
   }
   function get(id:string){
@@ -601,7 +665,7 @@ export function createCodexTaskManager(options:TaskOptions){
     interruptGeneration++;await Promise.all([...startsInFlight]);
     await Promise.all([...active.values()].map(a=>{requestStop(a,'interrupted','pc_codex_grant_revoked');return a.done;}));
   }
-  return {start,wait,cancel,interrupt,list:()=>all().map(publicRecord).slice(0,20),
+  return {restartResumed,start,wait,cancel,interrupt,list:()=>all().map(publicRecord).slice(0,20),
     activeCount:()=>all().filter(running).length,
     logs(id:string,cursor:number){
       if(!Number.isSafeInteger(cursor)||cursor<0)throw invalidPcArgument('cursor','range');

@@ -1,6 +1,7 @@
 import {test,expect} from 'bun:test';
 import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
+import {randomUUID} from 'node:crypto';
 import {join,dirname} from 'node:path';
 import {createCodexTaskManager,MAX_CONCURRENT_CODEX_TASKS} from '../src/pc-control/codex-tasks';
 import type {PcCommandSpec} from '../src/pc-control/jobs';
@@ -20,7 +21,7 @@ function fixture(){
     writePrivateAtomic:(p:string,b:Buffer)=>writeFileSync(p,b),
     inspectProcess:(pid:number)=>({state:pid===process.pid||alive.has(pid)?'alive':'dead',startTime:'fixture'}),
   };
-  const make=()=>createCodexTaskManager({directory,files,
+  const options=()=>({directory,files,
     acquireLock:(path:string)=>{
       if(locks.has(path))throw Object.assign(Error('busy'),{code:'pc_resource_busy'});
       locks.add(path);return {close(){locks.delete(path);}};
@@ -34,13 +35,14 @@ function fixture(){
       const exit=(code:number)=>{alive.delete(pid);resolve({exitCode:code});};
       launches.push({spec,cwd,pid,exit});
       return {pid,exited,terminate(){exit(1);}};
-    }});
+    }}) as Parameters<typeof createCodexTaskManager>[0];
+  const make=()=>createCodexTaskManager(options());
   const root=(name:string)=>{const p=join(directory,'projects',name);mkdirSync(p,{recursive:true});return p;};
   const input=(projectRoot:string,title='task')=>({projectRoot,title,prompt:'private prompt'});
   const succeed=(launch:{spec:PcCommandSpec;exit:(code:number)=>void})=>{
     writeFileSync(join(dirname(launch.spec.stdinFile!),'son.md'),'FENO_DURUM: TAMAM\n');launch.exit(0);
   };
-  return {directory,locks,launches,make,root,input,succeed};
+  return {directory,locks,launches,make,options,root,input,succeed};
 }
 
 test('two tasks in different projects run at the same time and finish independently',async()=>{
@@ -140,4 +142,48 @@ test('a running record written before concurrent tasks (no project folder) block
     expect(existsSync(join(dir,'run.lock'))).toBe(false);
     await manager.interrupt();
   }finally{rmSync(f.directory,{recursive:true,force:true});}
+});
+
+function stranded(f:ReturnType<typeof fixture>,over:Record<string,unknown>={}){
+  const id=randomUUID(),dir=join(f.directory,'codex-tasks',id),now=Date.now();
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'son.md'),'yarim rapor\n');writeFileSync(join(dir,'log.txt'),'');
+  // A restart killed the Codex process (pid 999999 is not alive in the fixture) a moment ago.
+  writeFileSync(join(dir,'state.json'),JSON.stringify({taskId:id,title:'yarim gorev',state:'running',pid:999999,startedAt:now-60000,updatedAt:now-5000,endedAt:null,
+    subagentsStarted:0,attempts:0,timeoutMinutes:60,projectRoot:f.root('proje'),sessionId:'01a230cb-805b-7df0-aa04-e04a6fc4ea24',...over}));
+  return {id,dir};
+}
+test('a task a restart stopped continues in its own Codex session and keeps its id',async()=>{
+  const f=fixture();const {id,dir}=stranded(f);
+  const manager=createCodexTaskManager({...f.options(),resumeAfterRestart:true,restartHealthPollMs:5});
+  try{
+    await manager.restartResumed;
+    expect(f.launches).toHaveLength(1);
+    expect(f.launches[0]!.spec.args).toContain('resume');
+    expect(f.launches[0]!.spec.args).toContain('01a230cb-805b-7df0-aa04-e04a6fc4ea24');
+    expect(readFileSync(join(dir,'devam.md'),'utf8')).toContain('Feno köprüsü yeniden başlatıldı');
+    expect(readFileSync(join(dir,'son-onceki.md'),'utf8')).toContain('yarim rapor');
+    expect(manager.list().find(r=>r.taskId===id)).toMatchObject({state:'running'});
+    f.succeed(f.launches[0]!);
+    expect(await manager.wait(id,1)).toMatchObject({state:'completed'});
+    expect(JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).restartResumes).toBe(1);
+  }finally{await manager.interrupt();rmSync(f.directory,{recursive:true,force:true});}
+});
+test('a stopped task without a session, past the window or resumed twice ends as interrupted',async()=>{
+  const f=fixture();
+  const none=stranded(f,{sessionId:undefined}).id;
+  const old=stranded(f,{updatedAt:Date.now()-20*60000}).id;
+  const twice=stranded(f,{restartResumes:2}).id;
+  const manager=createCodexTaskManager({...f.options(),resumeAfterRestart:true,restartHealthPollMs:5});
+  try{
+    await manager.restartResumed;
+    expect(f.launches).toHaveLength(0);
+    for(const id of [none,old,twice])expect(manager.list().find(r=>r.taskId===id)).toMatchObject({state:'interrupted'});
+  }finally{await manager.interrupt();rmSync(f.directory,{recursive:true,force:true});}
+});
+test('without the runtime option a stopped task still ends as interrupted',async()=>{
+  const f=fixture();const {id}=stranded(f);
+  const manager=f.make();
+  try{expect(f.launches).toHaveLength(0);expect(manager.list().find(r=>r.taskId===id)).toMatchObject({state:'interrupted'});}
+  finally{await manager.interrupt();rmSync(f.directory,{recursive:true,force:true});}
 });
