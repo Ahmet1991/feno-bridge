@@ -112,6 +112,7 @@ for (const interaction of ["automatic", "manual"] as const) {
   });
 }
 
+// Allow headroom beyond the four real one-second tunnel polls in this fixture.
 test("isolated 5.0.96 to 5.1.x full upgrade keeps the PC2 connector, versioned Bun and first-launch readiness", async () => {
   const root = mkdtempSync(join(tmpdir(), "codex-web-upgrade-e2e-"));
   const bundleDir = resolve(import.meta.dir, "../launcher/build");
@@ -225,7 +226,7 @@ test("isolated 5.0.96 to 5.1.x full upgrade keeps the PC2 connector, versioned B
     rmSync(versionedRoot, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
   }
-});
+}, 15_000);
 
 test("a failed capability refresh keeps the measured model list instead of failing setup", async () => {
   const stored = {
