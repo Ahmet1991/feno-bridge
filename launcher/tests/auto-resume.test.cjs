@@ -364,7 +364,7 @@ test('a chat of ordinary length gets the notice without the long-chat note',asyn
   assert.doesNotMatch(f.commands.find(x=>x.phase==='send').message,/çok uzadı/);
   assert.equal(f.binding().longChat,undefined);
 });
-function handoverFixture(t){
+function handoverFixture(t,longChat=true){
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'feno-handover-')),directory=path.join(root,'resume'),taskDirectory=path.join(root,'tasks');
   const chat='https://chatgpt.com/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793-yigit-home-perde-hali/c/22222222-3333-4444-8555-666666666666';
   const fresh='https://chatgpt.com/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793-yigit-home-perde-hali/c/33333333-4444-4555-8666-777777777777';
@@ -374,7 +374,7 @@ function handoverFixture(t){
   task('completed');
   fs.mkdirSync(path.join(directory,'bindings'),{recursive:true});
   fs.writeFileSync(path.join(directory,'sessions.json'),JSON.stringify([{session,url:chat,at:5}]));
-  fs.writeFileSync(path.join(directory,'bindings',id+'.json'),JSON.stringify({version:1,taskId:id,tabId:7,url:chat,expiresAt:10*3600000,delivery:'delivered',eventId:'a'.repeat(24),automatic:true,longChat:true}));
+  fs.writeFileSync(path.join(directory,'bindings',id+'.json'),JSON.stringify({version:1,taskId:id,tabId:7,url:chat,expiresAt:10*3600000,delivery:'delivered',eventId:'a'.repeat(24),automatic:true,...(longChat?{longChat:true}:{})}));
   let now=10,ready=false;const calls=[];
   const s=createAutoResume({files,directory,taskDirectory,isAuthorized:()=>true,clock:()=>now,intervalMs:20,command:async(action,args)=>{
     calls.push(action);
@@ -410,4 +410,25 @@ test('the notice of a long chat asks for the handover word',async t=>{
   await s.run();
   const message=f.commands.find(x=>x.phase==='send').message;
   assert.match(message,/DEVIR_HAZIR/);assert.match(message,/yeni Codex görevi başlatma/);
+});
+test('a chat of ordinary length that ends its reply with DEVIR_HAZIR is handed over too',async t=>{
+  const f=handoverFixture(t,false);
+  await f.s.run();
+  assert.equal(f.binding().handover,'waiting');assert.ok(!f.calls.includes('open'));
+  f.setReady(true);f.setClock(10+31000);await f.s.run();
+  assert.equal(f.calls.filter(c=>c==='open').length,1);assert.equal(f.binding().handover,'done');
+});
+test('the handover page check ignores a line break the composer puts before the chat link',async()=>{
+  const {handoverSendCode}=require('../electron/auto-resume.cjs');
+  const message='[FENO DEVİR] Önceki sohbet: https://chatgpt.com/c/x | devam et';
+  const oldDoc=global.document,oldLoc=global.location;let clicks=0,text='';
+  const editor={get innerText(){return text;},getBoundingClientRect:()=>({width:100,height:20}),focus(){}};
+  const button={disabled:false,getBoundingClientRect:()=>({width:20,height:20}),getAttribute:k=>k==='aria-label'?'Gönder':null,click(){clicks++;global.location.pathname='/g/g-p-1/c/22222222-3333-4444-8555-666666666666';global.location.href='https://chatgpt.com'+global.location.pathname;}};
+  global.location={pathname:'/g/g-p-1/project',href:'https://chatgpt.com/g/g-p-1/project'};
+  global.document={querySelectorAll:s=>s.startsWith('[contenteditable')?[editor]:s==='button'?[button]:[],
+    execCommand:(cmd,ui,value)=>{text=value.replace(' https://',' '+String.fromCharCode(10)+'https://');return true;}};
+  try{
+    const result=await eval(handoverSendCode(message));
+    assert.equal(result.state,'sent');assert.equal(clicks,1);
+  }finally{global.document=oldDoc;global.location=oldLoc;}
 });
