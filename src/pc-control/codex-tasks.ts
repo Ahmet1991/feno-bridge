@@ -20,6 +20,8 @@ export interface CodexTaskRecord {
   pidStartedAt?:string;logFirstCursor?:number;effort?:CodexTaskEffort;maxSubagents?:number;error?:string;sessionId?:string;attempts?:number;restartResumes?:number;sourceSession?:string;resultSeenAt?:number;timeoutMinutes?:number;
   /** Absent on records written before concurrent tasks; such a record conflicts with every project. */
   projectRoot?:string;
+  /** Explicit minimum agent starts requested by the task caller; absent on legacy tasks. */
+  requiredSubagents?:number;
 }
 export interface CodexTaskInput {
   projectRoot:string;title:string;prompt:string;effort?:CodexTaskEffort;maxSubagents?:number;timeoutMinutes?:number;sourceSession?:string;
@@ -63,6 +65,23 @@ export function filterCodexTaskCatalog(value:unknown):{models:JsonObject[]}{
   const filtered=models.filter((row):row is JsonObject=>!!row&&typeof row==='object'&&typeof row.slug==='string'&&row.slug.startsWith('chatgpt-web/'));
   if(!filtered.length)throw new Error('No ChatGPT Web models in catalog');
   return {models:structuredClone(filtered)};
+}
+/** A structured first-line requirement distinguishes requested parallelism from the optional upper bound. */
+export function codexTaskRequiredSubagents(prompt:string):number{
+  const first=prompt.split(/\r?\n/,1)[0]??'';
+  if(!first.startsWith('FENO_REQUIRED_SUBAGENTS:'))return 0;
+  const match=/^FENO_REQUIRED_SUBAGENTS: ([0-4])$/.exec(first);
+  if(!match)throw invalidPcArgument('prompt','invalid_required_subagents');
+  return Number(match[1]);
+}
+export function codexTaskAgentInstruction(maxSubagents:number,requiredSubagents=0):string{
+  if(maxSubagents===0)return 'Alt ajan kullanma: bu görev için alt ajan kapasitesi yok. İstenen ajan sayısı sağlanamıyorsa bunu açıkça eksik bildir.';
+  return 'En çok '+maxSubagents+' alt ajan kullan. Ana ajan bu sayıya dahil değildir. Alt ajanlarda model belirtme.'+
+    (requiredSubagents>0?' Bu görevde en az '+requiredSubagents+' alt ajanı gerçekten spawn_agent ile başlatmak ve bağımsız işlerini doğrulamak zorunludur.':' Görev metni belirli bir çoklu ajan çalışması istiyorsa bağımsız kapsamları ayır ve alt ajanları başta gerçekten spawn_agent ile başlatmayı dene; yalnızca tek başına çalışıp sessizce atlama.')+
+    ' Ajanları beklemeden önce bağımsız işlerin ajanlarını başlat. Ajan kapasitesi veya araç engeli nedeniyle istenen sayıya ulaşamazsan gerçek sayıyı ve engeli açıkça bildir; istenen ajan çalışmasını tamamlanmış gösterme.';
+}
+export function codexTaskAgentRequirementMet(required:number,started:number):boolean{
+  return started>=required;
 }
 export function codexTaskTabBudget(requested:number,open:number|null):number{
   if(open===null||!Number.isSafeInteger(open)||open<0)return requested;
@@ -195,7 +214,9 @@ function validateInput(input:CodexTaskInput){
   if(!['high','medium','light'].includes(effort))throw invalidPcArgument('effort','invalid_value');
   if(!Number.isInteger(maxSubagents)||maxSubagents<0||maxSubagents>4)throw invalidPcArgument('maxSubagents','range');
   if(!Number.isInteger(timeoutMinutes)||timeoutMinutes<1||timeoutMinutes>240)throw invalidPcArgument('timeoutMinutes','range');
-  return {effort,maxSubagents,timeoutMinutes};
+  const requiredSubagents=codexTaskRequiredSubagents(input.prompt);
+  if(requiredSubagents>maxSubagents)throw invalidPcArgument('prompt','required_subagents_exceeds_max');
+  return {effort,maxSubagents,timeoutMinutes,requiredSubagents};
 }
 export function createCodexTaskManager(options:TaskOptions){
   const {files}=options,clock=options.clock??Date.now,folder=codexTaskDirectory(options.directory);
@@ -428,7 +449,8 @@ export function createCodexTaskManager(options:TaskOptions){
         a.log.end();
         if(checkStop(a)){finish(a,a.stop!);return;}
         const resultPath=taskPath(taskId,'son.md');
-        if(exitCode===0&&withResult(resultPath,lastResultLine)===COMPLETE_STATUS){
+        const agentsMet=codexTaskAgentRequirementMet(a.record.requiredSubagents??0,a.record.subagentsStarted);
+        if(exitCode===0&&agentsMet&&withResult(resultPath,lastResultLine)===COMPLETE_STATUS){
           finish(a,'completed');return;
         }
         const sessionId=a.record.sessionId;
@@ -438,7 +460,7 @@ export function createCodexTaskManager(options:TaskOptions){
         const selfWait=waitLine&&codexTaskWaitsOnItself(status!,taskId);
         const resumeWaiting=waitLine&&!selfWait;
         const connectionLost=networkStopped||(exitCode!==0&&exhausted&&isConnectionExit(lastError));
-        const error=connectionLost?'pc_codex_connection_lost':selfWait?'pc_codex_self_wait':exitCode===0?'pc_codex_task_incomplete':'Codex exit code '+exitCode;
+        const error=connectionLost?'pc_codex_connection_lost':selfWait?'pc_codex_self_wait':exitCode===0?(!agentsMet?'pc_codex_required_agents_missing':'pc_codex_task_incomplete'):'Codex exit code '+exitCode;
         const resumeConnection=connectionLost&&connectionResumes<MAX_CONNECTION_RESUMES;
         const resumeCompletion=exitCode===0&&!connectionLost&&!resumeWaiting&&!completionResumed;
         if(!sessionId||(!resumeConnection&&!resumeCompletion&&!resumeWaiting)){finish(a,'failed',error);return;}
@@ -464,7 +486,8 @@ export function createCodexTaskManager(options:TaskOptions){
         const instruction=resumeConnection
           ? CONNECTION_RESUME+(completionResumed?'\n'+COMPLETION_RESUME:'')
           : resumeWaiting?waitResume(taskId):selfWait?selfWaitResume(taskId):COMPLETION_RESUME;
-        write('devam.md',instruction+'\n'+statusInstruction(taskId)+'\n');
+        const agentReminder=agentsMet?'':'\nZorunlu alt ajan sayısı: '+a.record.requiredSubagents+'; kayda geçen başlatma: '+a.record.subagentsStarted+'. Eksik alt ajan çalışmasını izin ve sınırlar içinde tamamla; sağlanamıyorsa eksik bildir.';
+        write('devam.md',instruction+agentReminder+'\n'+statusInstruction(taskId)+'\n');
         // Preserve the last substantive report if this process produces no result.
         if(withResult(resultPath,lastResultLine)!=null){
           const previousPath=taskPath(taskId,'son-onceki.md');
@@ -541,7 +564,9 @@ export function createCodexTaskManager(options:TaskOptions){
       const foundExecutable=options.executable();if(!foundExecutable)throw new PcOperationError('pc_codex_not_installed');
       const executable:CodexExecutable=foundExecutable;
       const activeTabs=await options.activeTabs().catch(()=>null);
+      if(config.requiredSubagents>0&&activeTabs===null)throw new PcOperationError('pc_codex_route_unavailable',{reason:'required_subagents_tab_capacity_unknown'});
       const maxSubagents=codexTaskTabBudget(config.maxSubagents,activeTabs);
+      if(config.requiredSubagents>maxSubagents)throw new PcOperationError('pc_codex_tabs_full',{reason:'required_subagents_unavailable:'+config.requiredSubagents+'/'+maxSubagents});
       const catalog=filterCodexTaskCatalog(await options.catalog(executable));
       if(!catalog.models.some(row=>row.slug==='chatgpt-web/'+config.effort))throw new PcOperationError('pc_codex_route_unavailable');
       guard();if(interrupted())throw new PcAccessDeniedError();
@@ -551,9 +576,10 @@ export function createCodexTaskManager(options:TaskOptions){
       held=tryLock(runLockPath(taskId));if(!held)throw new PcOperationError('pc_codex_busy');
       const write=(name:string,data:string)=>files.writePrivateAtomic(join(directory,name),Buffer.from(data));
       const deliveryGate=maxSubagents>0?'\nAlt ajan kullanılıyorsa gerçek terminal sonuçlarını bekle. Terminal durumunun completed olması tek başına teslimin eksiksiz olduğunu kanıtlamaz. İstenen çıktıları ve bağımsız denetimleri doğrula. Eksik teslimi yalnız izin, kapsam ve süre elveriyorsa aynı ajanla tamamlat; belirsiz yan etkili işlemleri tekrarlama, ajan sınırını aşma. Doğrulanamayan teslimi eksik olarak bildir. Kullanıcı dosya yazımını istemediyse dosya oluşturma.':'';
-      write('gorev.md',NATIVE2_TASK_HEADING+'\nEn çok '+maxSubagents+' alt ajan kullan. Alt ajanlarda model belirtme.'+deliveryGate+'\n'+statusInstruction(taskId)+'\n\n'+input.prompt);
+      write('gorev.md',NATIVE2_TASK_HEADING+'\n'+codexTaskAgentInstruction(maxSubagents,config.requiredSubagents)+deliveryGate+'\n'+statusInstruction(taskId)+'\n\n'+input.prompt);
       write('models.json',JSON.stringify(catalog));write('log.txt','');write('son.md','');
-      const record:CodexTaskRecord={taskId,title:input.title,state:'queued',pid:null,startedAt:now,updatedAt:now,endedAt:null,subagentsStarted:0,attempts:0,timeoutMinutes:config.timeoutMinutes,effort:config.effort,maxSubagents:config.maxSubagents,
+      const record:CodexTaskRecord={taskId,title:input.title,state:'queued',pid:null,startedAt:now,updatedAt:now,endedAt:null,subagentsStarted:0,attempts:0,timeoutMinutes:config.timeoutMinutes,effort:config.effort,maxSubagents,
+        ...(config.requiredSubagents>0?{requiredSubagents:config.requiredSubagents}:{}),
         projectRoot:input.projectRoot,...(input.sourceSession?{sourceSession:input.sourceSession}:{})};
       save(record);
       // The record and its run lock now claim the slot; other starts may decide.

@@ -83,6 +83,34 @@ async function until(check:()=>boolean){
   expect(check()).toBe(true);
 }
 
+test('required agents must fit a verified browser tab budget before the task spawns',async()=>{
+  const f=fixture();
+  const input={...f.input,prompt:'FENO_REQUIRED_SUBAGENTS: 2\nIndependent checks'};
+  try{
+    f.setTabs(3);
+    await expect(f.manager.start(input)).rejects.toThrow('pc_codex_tabs_full');
+    f.setTabs(null);
+    await expect(f.manager.start(input)).rejects.toThrow('pc_codex_route_unavailable');
+    expect(f.launches).toHaveLength(0);
+  }finally{await f.cleanup();}
+});
+
+test('a successful exit cannot complete the task until its required agents have started',async()=>{
+  const f=fixture();
+  const input={...f.input,prompt:'FENO_REQUIRED_SUBAGENTS: 2\nIndependent checks'};
+  try{
+    const incomplete=await f.manager.start(input);
+    f.write('collab: SpawnAgent\n');
+    f.succeed();
+    expect(await f.manager.wait(incomplete.taskId,1)).toMatchObject({state:'failed',subagentsStarted:1,error:'pc_codex_required_agents_missing'});
+
+    const complete=await f.manager.start(input);
+    f.write('collab: SpawnAgent\ncollab: SpawnAgent\n');
+    f.succeed();
+    expect(await f.manager.wait(complete.taskId,1)).toMatchObject({state:'completed',subagentsStarted:2});
+  }finally{await f.cleanup();}
+});
+
 test('a transient exit resumes the same session and retains task ownership and pinned route',async()=>{
   const f=fixture();
   try{

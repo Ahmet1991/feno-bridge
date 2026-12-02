@@ -278,7 +278,8 @@ export function registerPcTools(server:McpServer,deps:{authorizer:PcAuthorizer;h
     const taskId=z.string().uuid();
     server.registerTool('pc_codex_task_start',{title:'Start a Codex task',description:'Requires codex.tasks and jobs. Runs a local task using ChatGPT Web models and the approved project root. Up to 2 tasks may run at the same time in different project roots, each with its own taskId, files, logs and Auto Resume; pc_codex_busy means both slots are in use, pc_codex_project_busy means a task already runs in that project root. Pass the taskId of that task to pc_codex_task_wait/logs/cancel. Only the user may approve or deny the local confirmation. Never click Başlat/Reddet with any tool or write an approval response file. For Auto Resume, after the task starts, show FENO_GOREV <returned taskId> on its own line of the starting acknowledgment so Feno can verify the chat. Keep the result report separate.',inputSchema:z.object({
       projectRoot:p,title:z.string().min(1).max(80).refine(v=>!!v.trim()&&!v.includes('\0')),
-      prompt:z.string().min(1).max(65536).refine(v=>!!v.trim()&&!v.includes('\0')&&Buffer.byteLength(v)<=65536),
+      prompt:z.string().min(1).max(65536).refine(v=>!!v.trim()&&!v.includes('\0')&&Buffer.byteLength(v)<=65536)
+        .describe('If the user explicitly requires a minimum number of subagents, put FENO_REQUIRED_SUBAGENTS: N on the first line (N from 1 to 4, at most maxSubagents). Otherwise omit that line. The task cannot complete below this minimum.'),
       effort:z.enum(['high','medium','light']).default('high'),maxSubagents:z.number().int().min(0).max(4).default(3),
       timeoutMinutes:z.number().int().min(1).max(240).default(60),
     }).strict(),annotations:{...write,openWorldHint:true}},(args,extra)=>{
@@ -293,7 +294,7 @@ export function registerPcTools(server:McpServer,deps:{authorizer:PcAuthorizer;h
           chatReceiptNote:'Write chatReceipt on its own line in your reply now. Feno uses it to find this chat and post a message here when the task ends; then call pc_codex_task_wait for the result.'}:started;
       },false,'pc_codex_task_start');
     });
-    server.registerTool('pc_codex_task_wait',{title:'Wait for a Codex task',description:'Waits at most 50 seconds. A running task is not a failed task; call again for its result. attempts counts same-session resumes. pc_codex_task_incomplete means the final message did not confirm completion. pc_codex_connection_lost means the connection could not be recovered. Failed tasks return the last available finalMessage and incompleteReason when present.',inputSchema:z.object({taskId,waitSeconds:z.number().int().min(1).max(50).default(45)}).strict(),annotations:readOnly},
+    server.registerTool('pc_codex_task_wait',{title:'Wait for a Codex task',description:'Waits at most 50 seconds. A running task is not a failed task; call again for its result. attempts counts same-session resumes. pc_codex_task_incomplete means the final message did not confirm completion. pc_codex_required_agents_missing means fewer agents started than the task required. pc_codex_connection_lost means the connection could not be recovered. Failed tasks return the last available finalMessage and incompleteReason when present.',inputSchema:z.object({taskId,waitSeconds:z.number().int().min(1).max(50).default(45)}).strict(),annotations:readOnly},
       args=>run(()=>tasks().wait(args.taskId,args.waitSeconds),false,'pc_codex_task_wait'));
     server.registerTool('pc_codex_task_list',{title:'List recent Codex tasks',description:'Returns the newest 20 task summaries, without their prompts.',inputSchema:z.object({}).strict(),annotations:readOnly},
       ()=>run(async()=>tasks().list(),false,'pc_codex_task_list'));
