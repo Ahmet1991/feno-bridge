@@ -280,6 +280,14 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
   }
   const handoverPath=path.join(directory,'handovers.json'),handoverChecks=new Map();
   function handedOver(){try{const v=JSON.parse(files.readPrivateFile(handoverPath,65536).toString('utf8'));return Array.isArray(v)?v.filter(x=>typeof x==='string'):[];}catch{return [];}}
+  // 02.12: a page script run in the same second a tab was opened failed while the page still loaded.
+  async function settledJs(tabId,code,timeoutSeconds,guard){
+    for(let attempt=0;attempt<4&&guard();attempt++){
+      if(attempt)await new Promise(resolve=>setTimeout(resolve,2000));
+      try{const r=await command('js',{tabId,code,timeoutSeconds,maxChars:4000},guard);if(r?.ok===true)return JSON.parse(r.data.json);}catch{}
+    }
+    return undefined;
+  }
   async function handoverStep(bid,b){
     if(!b.handover){b={...b,handover:'waiting',handoverSince:clock()};save(bid,b);}
     if(b.handover!=='waiting')return;
@@ -303,7 +311,7 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
     try{
       const opened=await command('open',{url:'https://chatgpt.com'+project+'/project',timeoutSeconds:25},keep);
       if(opened?.ok===true&&Number.isSafeInteger(opened.data?.tabId))
-        result=JSON.parse((await command('js',{tabId:opened.data.tabId,code:handoverSendCode(handoverMessage(b.url)),timeoutSeconds:45,maxChars:2000},keep))?.data?.json);
+        result=await settledJs(opened.data.tabId,handoverSendCode(handoverMessage(b.url)),45,keep);
     }catch{}
     let url;try{url=result?.url?conversation(result.url):undefined;}catch{}
     if(current(bid,started))save(bid,{...started,handover:result?.state==='sent'||result?.state==='sent_unconfirmed'?'done':'failed',...(url?{handoverUrl:url}:{})});
@@ -454,13 +462,13 @@ async function projectChats(input){
 async function receiptProbe(input){
   const norm=t=>(t??'').toLowerCase().replace(/[*`]/g,'').replace(/[\s:]+/g,' ');
   const needle='feno_gorev '+input.taskId.toLowerCase();
-  const seen=()=>[...document.querySelectorAll('[data-message-author-role="assistant"]')].some(m=>norm(m.textContent).includes(needle));
+  const seen=()=>[...document.querySelectorAll('[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"]')].some(m=>norm(m.textContent).includes(needle));
   for(let i=0;i<30&&!seen();i++)await new Promise(r=>setTimeout(r,500));
   return {url:location.href,receipt:seen()};
 }
 // Runs in the long chat: ready to hand over once idle and its last reply ends with the handover word.
 async function handoverReady(input){
-  const replies=[...document.querySelectorAll('[data-message-author-role="assistant"]')];
+  const replies=[...document.querySelectorAll('[data-message-author-role="assistant"], [data-content-search-unit-key$=":assistant"]')];
   const last=replies.at(-1),busy=[...document.querySelectorAll('button')].some(b=>/durdur|stop|cancel response/i.test((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')));
   const turns=[...document.querySelectorAll('[data-talvt-turn-state]')],settled=!turns.length||turns.at(-1).getAttribute('data-talvt-turn-state')==='complete';
   return {url:location.href,ready:!busy&&settled&&!!last&&/DEVIR_HAZIR\s*$/.test((last.textContent||'').trim())};

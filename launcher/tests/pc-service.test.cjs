@@ -344,3 +344,22 @@ test('discovery closes its tab when no recent chat carries the receipt and waits
   now=60000;await poll();assert.equal(calls.filter(c=>c==='open').length,1);
   now=200000;await poll();assert.equal(calls.filter(c=>c==='open').length,2);
 });
+test('discovery retries a project page that is still loading and a close the extension refuses at first',async()=>{
+  const {createAutoResumeAutoArmer}=require('../electron/pc-service.cjs');
+  const taskId='11111111-2222-4333-8444-555555555555',sourceSession='a'.repeat(64),project='/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793';
+  const chat='https://chatgpt.com'+project+'/c/22222222-3333-4444-8555-666666666666';
+  const calls=[];let listFails=1,closeFails=1;
+  const poll=createAutoResumeAutoArmer({activeTasks:()=>[{taskId,sourceSession,startedAt:1}],enabled:()=>true,authorized:()=>true,clock:()=>10,
+    resume:{hasBinding:()=>false,followsSession:()=>false,status:()=>null,rememberedConversation:()=>undefined,recentProjects:()=>[project],arm:()=>assert.fail('must not arm')},
+    command:async(action,args)=>{
+      calls.push(action);
+      if(action==='tabs')return {ok:true,data:{windows:[{tabs:[]}]}};
+      if(action==='open')return {ok:true,data:{tabId:9}};
+      if(action==='navigate')return {ok:true,data:{}};
+      if(action==='close')return closeFails-->0?{ok:false,code:'pc_chrome_rejected'}:{ok:true,data:{}};
+      if(args.code.includes('projectChats'))return listFails-->0?{ok:false,code:'pc_chrome_blocked_page'}:{ok:true,data:{json:JSON.stringify([chat])}};
+      return {ok:true,data:{json:JSON.stringify({url:chat,receipt:false})}};
+    }});
+  await poll();
+  assert.deepEqual(calls,['tabs','open','js','js','navigate','js','close','close']);
+});

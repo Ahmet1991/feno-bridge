@@ -91,7 +91,11 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
       let keep=false;
       try{
         let chats=[];
-        try{const r=await command('js',{tabId,code:projectChatsCode(project,AUTO_ARM_DISCOVER_CHATS),timeoutSeconds:20,maxChars:4000},guard);chats=JSON.parse(r?.data?.json??'[]');}catch{}
+        // 02.12: the page script failed when it ran in the same second the tab was opened; retry while it loads.
+        for(let attempt=0;attempt<4&&!chats.length&&guard();attempt++){
+          if(attempt)await new Promise(resolve=>setTimeout(resolve,2000));
+          try{const r=await command('js',{tabId,code:projectChatsCode(project,AUTO_ARM_DISCOVER_CHATS),timeoutSeconds:20,maxChars:4000},guard);if(r?.ok===true)chats=JSON.parse(r.data.json);}catch{}
+        }
         for(const url of Array.isArray(chats)?chats:[]){
           if(!guard())break;
           let target;try{target=conversation(url);}catch{continue;}
@@ -101,7 +105,13 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
           let found;try{found=conversation(info?.url);}catch{continue;}
           if(info?.receipt===true&&found===info.url){keep=true;return {tabId,url:found};}
         }
-      }finally{if(!keep)try{await command('close',{tabId,timeoutSeconds:10},guard);}catch{}}
+      }finally{
+        // The extension records a new tab as Feno's a moment after opening it; until then closing is refused.
+        for(let attempt=0;!keep&&attempt<4;attempt++){
+          if(attempt)await new Promise(resolve=>setTimeout(resolve,1500));
+          try{if((await command('close',{tabId,timeoutSeconds:10},()=>true))?.ok===true)break;}catch{}
+        }
+      }
     }
     return null;
   }
