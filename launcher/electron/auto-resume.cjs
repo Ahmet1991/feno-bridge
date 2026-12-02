@@ -27,8 +27,11 @@ function validBinding(b){
 // Runs inside the explicitly selected Chrome tab. Reads no other chat or account data.
 // Requires an exact URL and one visible empty editor. Fails closed on unknown UI.
 async function pageOperation(input){
+  const flat=t=>(t??'').replace(/\s+/g,' ').trim();
   const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;
-  const editor=()=>{const es=[...document.querySelectorAll('[contenteditable=true][role=textbox]')].filter(visible);return es.length===1?es[0]:null;};
+  // 02.12: in a background tab the composer was laid out with zero width; a rendered box is enough for it.
+  const rendered=e=>typeof e.getClientRects!=='function'?visible(e):e.getClientRects().length>0&&(typeof getComputedStyle!=='function'||getComputedStyle(e).visibility!=='hidden');
+  const editor=()=>{const es=[...document.querySelectorAll('[contenteditable=true][role=textbox]')].filter(rendered);return es.length===1?es[0]:null;};
   const busy=()=>[...document.querySelectorAll('button')].some(b=>visible(b)&&
     /durdur|stop|cancel response/i.test((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')));
   const messages=role=>[...document.querySelectorAll(`[data-message-author-role="${role}"], [data-content-search-unit-key$=":${role}"]`)];
@@ -66,17 +69,17 @@ async function pageOperation(input){
     if(!same()||e.innerText.trim()||busy())return {state:'busy_or_unknown'};
     // execCommand's boolean is not an acknowledgement. Inspect the actual editor.
     document.execCommand('insertText',false,input.message);
-    return {state:editor()?.innerText.trim()===input.message?'prepared':'not_submitted'};
+    return {state:flat(editor()?.innerText)===flat(input.message)?'prepared':'not_submitted'};
   }
   if(input.phase!=='send')return {state:'invalid_phase'};
   // Dispatch in a separate broker command after the framework has rendered Send.
   // Exact text comparison prevents clicking a user-edited draft.
   // An empty editor with no marker anywhere on the page means the notification was never staged.
   if(!e.innerText.trim()&&!markerSeen())return {state:'not_staged'};
-  if(e.innerText.trim()!==input.message)return {state:'draft_changed'};
+  if(flat(e.innerText)!==flat(input.message))return {state:'draft_changed'};
   const buttons=[...document.querySelectorAll('button')].filter(b=>visible(b)&&!b.disabled&&
     (/^(Gönder|Send|Send prompt)$/i.test(b.getAttribute('aria-label')||'')||b.getAttribute('data-testid')==='send-button'));
-  if(!same()||busy()||editor()!==e||e.innerText.trim()!==input.message)return {state:'draft_changed'};
+  if(!same()||busy()||editor()!==e||flat(e.innerText)!==flat(input.message))return {state:'draft_changed'};
   if(buttons.length!==1)return {state:'send_unavailable'};
   buttons[0].click();
   return {state:'clicked'};
@@ -478,7 +481,9 @@ async function handoverSend(input){
   // 02.12: the composer put a line break before the chat link; compare the text with whitespace collapsed.
   const norm=t=>(t??'').replace(/\s+/g,' ').trim();
   const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;
-  const editor=()=>{const es=[...document.querySelectorAll('[contenteditable=true][role=textbox]')].filter(visible);return es.length===1?es[0]:null;};
+  // 02.12: in a background tab the composer was laid out with zero width; a rendered box is enough for it.
+  const rendered=e=>typeof e.getClientRects!=='function'?visible(e):e.getClientRects().length>0&&(typeof getComputedStyle!=='function'||getComputedStyle(e).visibility!=='hidden');
+  const editor=()=>{const es=[...document.querySelectorAll('[contenteditable=true][role=textbox]')].filter(rendered);return es.length===1?es[0]:null;};
   let e;for(let i=0;i<30&&!(e=editor());i++)await new Promise(r=>setTimeout(r,500));
   if(!e)return {state:'no_editor'};
   if(!location.pathname.endsWith('/project'))return {state:'wrong_page'};
