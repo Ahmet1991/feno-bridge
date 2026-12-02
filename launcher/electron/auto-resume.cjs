@@ -89,7 +89,7 @@ async function pageOperation(input){
 const LONG_CHAT_CHARS=250000;
 // 02.12 (user's standing permission): a long chat that answers DEVIR_HAZIR is handed over once to a new chat
 // in the same project. It is given up when the word does not come within an hour.
-const HANDOVER_WAIT_MS=60*60000;
+const HANDOVER_WAIT_MS=60*60000,HANDOVER_CHECK_MS=30000;
 const handoverMessage=url=>'[FENO DEVİR - otomatik] Önceki sohbet çok uzadığı için Feno bu projede yeni sohbet açtı. Önceki sohbet: '+url+
   ' | Proje durum dosyasını, son commit\'i ve açık Feno görevlerini (pc_codex_task_list) oku; projenin talimatlarına uyarak kaldığın yerden onay beklemeden devam et.';
 const MAX_BINDINGS=16,BINDING_RETENTION=7*24*60*60*1000,REOPEN_INTERVAL=5*60000;
@@ -278,13 +278,15 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
     if(b.delivery!=='needs_review')save(bid,{...b,delivery:'needs_review'});
     try{audit({action:'auto_resume_delivery',outcome:'needs_review',stage:'resent_unconfirmed'});}catch{}
   }
-  const handoverPath=path.join(directory,'handovers.json');
+  const handoverPath=path.join(directory,'handovers.json'),handoverChecks=new Map();
   function handedOver(){try{const v=JSON.parse(files.readPrivateFile(handoverPath,65536).toString('utf8'));return Array.isArray(v)?v.filter(x=>typeof x==='string'):[];}catch{return [];}}
   async function handoverStep(bid,b){
     if(!b.handover){b={...b,handover:'waiting',handoverSince:clock()};save(bid,b);}
     if(b.handover!=='waiting')return;
     if(handedOver().includes(b.url)){save(bid,{...b,handover:'done'});return;}
-    if(clock()-b.handoverSince>HANDOVER_WAIT_MS){save(bid,{...b,handover:'failed'});try{audit({action:'auto_resume_handover',outcome:'failed',stage:'no_ready_word'});}catch{}return;}
+    if(clock()-b.handoverSince>HANDOVER_WAIT_MS){save(bid,{...b,handover:'failed'});if(b.longChat)try{audit({action:'auto_resume_handover',outcome:'failed',stage:'no_ready_word'});}catch{}return;}
+    // A chat of ordinary length is only watched for the word, every 30 s instead of every cycle.
+    if(!b.longChat){const last=handoverChecks.get(bid)??-Infinity;if(clock()-last<HANDOVER_CHECK_MS&&clock()>=last)return;handoverChecks.set(bid,clock());}
     const guard=()=>current(bid,b);
     let info;try{info=JSON.parse((await command('js',{tabId:b.tabId,code:handoverReadyCode(),timeoutSeconds:10,maxChars:2000},guard))?.data?.json);}catch{return;}
     if(info?.ready!==true||info.url!==b.url||!guard())return;
@@ -310,7 +312,8 @@ function createAutoResume({files,directory,taskDirectory,command,isAuthorized,cl
   async function cycleOne(bid){
     let b=load(bid);
     if(!b||b.expiresAt<=clock())return;
-    if(b.delivery==='delivered'&&b.longChat&&!b.follow&&b.handover!=='done'&&b.handover!=='failed'&&b.handover!=='started'){await handoverStep(bid,b);return;}
+    // 02.12: a chat may suggest a new chat itself (project rule) before it grows past the size limit.
+    if(b.delivery==='delivered'&&!b.follow&&b.handover!=='done'&&b.handover!=='failed'&&b.handover!=='started'){await handoverStep(bid,b);return;}
     if(b.delivery==='delivered'&&b.follow){
       const {session,after}=b.follow,now=clock();
       const next=records(files,taskDirectory).filter(r=>r.sourceSession===session&&r.startedAt>after&&r.startedAt<=now)
@@ -464,6 +467,8 @@ async function handoverReady(input){
 }
 // Runs on the project page: starts one new chat in the project with exactly this message.
 async function handoverSend(input){
+  // 02.12: the composer put a line break before the chat link; compare the text with whitespace collapsed.
+  const norm=t=>(t??'').replace(/\s+/g,' ').trim();
   const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;
   const editor=()=>{const es=[...document.querySelectorAll('[contenteditable=true][role=textbox]')].filter(visible);return es.length===1?es[0]:null;};
   let e;for(let i=0;i<30&&!(e=editor());i++)await new Promise(r=>setTimeout(r,500));
@@ -471,11 +476,11 @@ async function handoverSend(input){
   if(!location.pathname.endsWith('/project'))return {state:'wrong_page'};
   if(e.innerText.trim())return {state:'draft'};
   e.focus();document.execCommand('insertText',false,input.message);
-  if(editor()?.innerText.trim()!==input.message)return {state:'not_staged'};
+  if(norm(editor()?.innerText)!==norm(input.message))return {state:'not_staged'};
   const button=()=>[...document.querySelectorAll('button')].filter(b=>visible(b)&&!b.disabled&&
     (/^(Gönder|Send|Send prompt)$/i.test(b.getAttribute('aria-label')||'')||b.getAttribute('data-testid')==='send-button'));
   let buttons=button();for(let i=0;i<10&&buttons.length!==1;i++){await new Promise(r=>setTimeout(r,300));buttons=button();}
-  if(buttons.length!==1||editor()?.innerText.trim()!==input.message)return {state:'send_unavailable'};
+  if(buttons.length!==1||norm(editor()?.innerText)!==norm(input.message))return {state:'send_unavailable'};
   buttons[0].click();
   for(let i=0;i<40&&!/\/c\/[0-9a-f-]{36}/.test(location.pathname);i++)await new Promise(r=>setTimeout(r,500));
   return /\/c\/[0-9a-f-]{36}/.test(location.pathname)?{state:'sent',url:location.href}:{state:'sent_unconfirmed'};
