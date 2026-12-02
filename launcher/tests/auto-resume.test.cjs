@@ -432,3 +432,26 @@ test('the handover page check ignores a line break the composer puts before the 
     assert.equal(result.state,'sent');assert.equal(clicks,1);
   }finally{global.document=oldDoc;global.location=oldLoc;}
 });
+
+test('handover submits through a rendered zero-width Send button in a background tab',async()=>{
+  const {handoverSendCode}=require('../electron/auto-resume.cjs');
+  const project='https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef';
+  const fresh=`${project}/c/22222222-3333-4444-8555-666666666666`;
+  const message='[FENO DEVİR] Kaldığın yerden devam et';
+  const oldDoc=global.document,oldLoc=global.location;
+  let draft='',clicks=0;
+  const rect={width:0,height:20};
+  const editor={get innerText(){return draft;},getBoundingClientRect:()=>rect,getClientRects:()=>[rect],focus(){}};
+  const send={disabled:false,getBoundingClientRect:()=>rect,getClientRects:()=>[rect],
+    getAttribute:key=>key==='data-testid'?'send-button':null,
+    click(){clicks++;draft='';global.location=new URL(fresh);}};
+  const hiddenSend={...send,getClientRects:()=>[],click(){assert.fail('unrendered Send was clicked');}};
+  global.location=new URL(`${project}/project`);
+  global.document={querySelectorAll:s=>s.startsWith('[contenteditable')?[editor]:s==='button'?[hiddenSend,send]:[],
+    execCommand:(_command,_unused,value)=>{draft=value;return true;}};
+  try{
+    assert.deepEqual(await eval(handoverSendCode(message)),{state:'sent',url:fresh});
+    assert.equal(clicks,1);
+    assert.equal(draft,'');
+  }finally{global.document=oldDoc;global.location=oldLoc;}
+});

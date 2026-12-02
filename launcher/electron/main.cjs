@@ -1509,6 +1509,7 @@ async function start() {
           else if(action==='full_access_config_retry')logger.warn('pc_control.full_access_config_retry',{code});
           else if(action==='auto_resume_auto_arm')logger.info('pc_control.auto_resume_auto_arm',{outcome,reason});
           else if(action==='auto_resume_delivery')logger.info('pc_control.auto_resume_delivery',{outcome,stage});
+          else if(action==='auto_resume_handover')logger.info('pc_control.auto_resume_handover',{outcome,stage});
           else logger.info('pc_control.local_consent',{action});
         },
       });

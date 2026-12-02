@@ -487,12 +487,15 @@ async function handoverSend(input){
   let e;for(let i=0;i<30&&!(e=editor());i++)await new Promise(r=>setTimeout(r,500));
   if(!e)return {state:'no_editor'};
   if(!location.pathname.endsWith('/project'))return {state:'wrong_page'};
+  const projectUrl=location.href;
   if(e.innerText.trim())return {state:'draft'};
   e.focus();document.execCommand('insertText',false,input.message);
   if(norm(editor()?.innerText)!==norm(input.message))return {state:'not_staged'};
-  const button=()=>[...document.querySelectorAll('button')].filter(b=>visible(b)&&!b.disabled&&
+  // The project composer and its Send button can both have zero width in a background tab.
+  const button=()=>[...document.querySelectorAll('button')].filter(b=>rendered(b)&&!b.disabled&&
     (/^(Gönder|Send|Send prompt)$/i.test(b.getAttribute('aria-label')||'')||b.getAttribute('data-testid')==='send-button'));
   let buttons=button();for(let i=0;i<10&&buttons.length!==1;i++){await new Promise(r=>setTimeout(r,300));buttons=button();}
+  if(location.href!==projectUrl)return {state:'wrong_page'};
   if(buttons.length!==1||norm(editor()?.innerText)!==norm(input.message))return {state:'send_unavailable'};
   buttons[0].click();
   for(let i=0;i<40&&!/\/c\/[0-9a-f-]{36}/.test(location.pathname);i++)await new Promise(r=>setTimeout(r,500));
