@@ -75,9 +75,11 @@ test('legacy opted-in ChatGPT session binding remains readable and follows only 
   const sends=f.commands.filter(x=>x.phase==='send');
   assert.equal(sends.length,2);
   assert.match(sends[1].message,new RegExp(nextId));
-  assert.match(sends[1].message,/üç kısa Türkçe madde/);
+  // 04.12: the user's standing order is to keep going: task list, progress percentage, next item.
+  assert.match(sends[1].message,/güncel iş listesi/);assert.match(sends[1].message,/genel ilerleme yüzdesi/);
   // The notice grants nothing itself; only the user's own earlier instruction lets the chat move on.
-  assert.match(sends[1].message,/tek başına yeni iş başlatma yetkisi vermez/);assert.match(sends[1].message,/istemediyse yeni görev başlatma/);
+  assert.match(sends[1].message,/onay bekleme ve durma/);assert.match(sends[1].message,/sıradaki işe hemen devam et/);
+  assert.match(sends[1].message,/Yalnız canlı sisteme, ödemeye, veri silmeye/);
   assert.equal(sends[1].url,url);
   assert.equal(restarted.status().taskId,nextId);
   const afterExpiry='a1111111-2222-4333-8444-555555555555';
@@ -375,16 +377,20 @@ function handoverFixture(t,longChat=true){
   fs.mkdirSync(path.join(directory,'bindings'),{recursive:true});
   fs.writeFileSync(path.join(directory,'sessions.json'),JSON.stringify([{session,url:chat,at:5}]));
   fs.writeFileSync(path.join(directory,'bindings',id+'.json'),JSON.stringify({version:1,taskId:id,tabId:7,url:chat,expiresAt:10*3600000,delivery:'delivered',eventId:'a'.repeat(24),automatic:true,...(longChat?{longChat:true}:{})}));
-  let now=10,ready=false;const calls=[];
+  let now=10,ready=false,sendState='staged';const calls=[];
   const s=createAutoResume({files,directory,taskDirectory,isAuthorized:()=>true,clock:()=>now,intervalMs:20,command:async(action,args)=>{
     calls.push(action);
     if(action==='open'){assert.equal(args.url,'https://chatgpt.com/g/g-p-6b0c9306f8c08191a5d6dd77cc2a6793/project');return {ok:true,data:{tabId:9}};}
-    if(args.code.includes('handoverSend')){calls.push('message:'+JSON.parse(args.code.slice(args.code.lastIndexOf(')(')+2,-1)).message);return {ok:true,data:{json:JSON.stringify({state:'sent',url:fresh})}};}
+    if(action==='close')return {ok:true,data:{}};
+    if(args.code.includes('handoverSend')){const input=JSON.parse(args.code.slice(args.code.lastIndexOf(')(')+2,-1));
+      if(input.phase==='stage'){calls.push('message:'+input.message);return {ok:true,data:{json:JSON.stringify({state:sendState})}};}
+      if(input.phase==='send')return {ok:true,data:{json:JSON.stringify({state:'clicked'})}};
+      return {ok:true,data:{json:JSON.stringify({state:'checked',url:fresh,onProject:false,mine:false,empty:true})}};}
     return {ok:true,data:{json:JSON.stringify({url:chat,ready})}};
   }});
   t.after(()=>{s.close();fs.rmSync(root,{recursive:true,force:true});});
   const binding=()=>JSON.parse(fs.readFileSync(path.join(directory,'bindings',id+'.json'),'utf8'));
-  return {s,calls,binding,task,chat,fresh,setReady:v=>ready=v,setClock:v=>now=v,handovers:()=>JSON.parse(fs.readFileSync(path.join(directory,'handovers.json'),'utf8'))};
+  return {s,calls,binding,task,chat,fresh,setReady:v=>ready=v,setSendState:v=>sendState=v,setClock:v=>now=v,handovers:()=>JSON.parse(fs.readFileSync(path.join(directory,'handovers.json'),'utf8'))};
 }
 test('a long chat that answers DEVIR_HAZIR is handed over once to a new chat in the same project',async t=>{
   const f=handoverFixture(t);
@@ -393,7 +399,7 @@ test('a long chat that answers DEVIR_HAZIR is handed over once to a new chat in 
   f.setReady(true);await f.s.run();
   assert.equal(f.calls.filter(c=>c==='open').length,1);
   const message=f.calls.find(c=>c.startsWith('message:'));
-  assert.match(message,/FENO DEVİR/);assert.ok(message.includes(f.chat));assert.match(message,/kaldığın yerden onay beklemeden devam et/);
+  assert.match(message,/FENO DEVİR/);assert.ok(message.includes(f.chat));assert.match(message,/onay bekleme ve durma/);assert.match(message,/sıradaki işe hemen devam et/);
   assert.equal(f.binding().handover,'done');assert.equal(f.binding().handoverUrl,f.fresh);
   assert.deepEqual(f.handovers(),[f.chat]);
   await f.s.run();assert.equal(f.calls.filter(c=>c==='open').length,1);
@@ -409,7 +415,7 @@ test('the notice of a long chat asks for the handover word',async t=>{
   const f=fixture(t),s=f.make();f.arm(s);f.complete();f.setInspectSize(300000);
   await s.run();
   const message=f.commands.find(x=>x.phase==='send').message;
-  assert.match(message,/DEVIR_HAZIR/);assert.match(message,/yeni Codex görevi başlatma/);
+  assert.match(message,/DEVIR_HAZIR/);assert.match(message,/sıradaki işe bu sohbette başlama/);assert.doesNotMatch(message,/sıradaki işe hemen devam et/);
 });
 test('a chat of ordinary length that ends its reply with DEVIR_HAZIR is handed over too',async t=>{
   const f=handoverFixture(t,false);
@@ -428,8 +434,8 @@ test('the handover page check ignores a line break the composer puts before the 
   global.document={querySelectorAll:s=>s.startsWith('[contenteditable')?[editor]:s==='button'?[button]:[],
     execCommand:(cmd,ui,value)=>{text=value.replace(' https://',' '+String.fromCharCode(10)+'https://');return true;}};
   try{
-    const result=await eval(handoverSendCode(message));
-    assert.equal(result.state,'sent');assert.equal(clicks,1);
+    assert.equal((await eval(handoverSendCode(message,'stage'))).state,'staged');
+    assert.equal((await eval(handoverSendCode(message,'send'))).state,'clicked');assert.equal(clicks,1);
   }finally{global.document=oldDoc;global.location=oldLoc;}
 });
 
@@ -450,8 +456,29 @@ test('handover submits through a rendered zero-width Send button in a background
   global.document={querySelectorAll:s=>s.startsWith('[contenteditable')?[editor]:s==='button'?[hiddenSend,send]:[],
     execCommand:(_command,_unused,value)=>{draft=value;return true;}};
   try{
-    assert.deepEqual(await eval(handoverSendCode(message)),{state:'sent',url:fresh});
+    assert.equal((await eval(handoverSendCode(message,'stage'))).state,'staged');
+    assert.equal((await eval(handoverSendCode(message,'send'))).state,'clicked');
+    assert.deepEqual(await eval(handoverSendCode(message,'check')),{state:'checked',url:fresh,onProject:false,mine:false,empty:true});
     assert.equal(clicks,1);
     assert.equal(draft,'');
   }finally{global.document=oldDoc;global.location=oldLoc;}
+});
+test('a handover keeps its own leftover draft, never overwrites someone else\'s, and retries when nothing went out',async t=>{
+  const {handoverSendCode}=require('../electron/auto-resume.cjs');
+  const message='[FENO DEVİR - otomatik] Önceki sohbet: x | devam et';
+  const oldDoc=global.document,oldLoc=global.location;let draft='';
+  const editor={get innerText(){return draft;},getBoundingClientRect:()=>({width:100,height:20}),focus(){}};
+  global.location={pathname:'/g/g-p-1/project',href:'https://chatgpt.com/g/g-p-1/project'};
+  global.document={querySelectorAll:q=>q.startsWith('[contenteditable')?[editor]:[],
+    execCommand:(command,_u,value)=>{if(command==='delete')draft='';if(command==='insertText')draft+=value;return true;}};
+  try{
+    draft=message;assert.equal((await eval(handoverSendCode(message,'stage'))).state,'staged');
+    draft='[FENO DEVİR - otomatik] eski bir devir';assert.equal((await eval(handoverSendCode(message,'stage'))).state,'staged');assert.equal(draft,message);
+    draft='kullanıcının yarım yazısı';assert.equal((await eval(handoverSendCode(message,'stage'))).state,'draft');assert.equal(draft,'kullanıcının yarım yazısı');
+  }finally{global.document=oldDoc;global.location=oldLoc;}
+  // The launcher takes the chat off the handed-over list when nothing went out and tries again later.
+  const f=handoverFixture(t);f.setReady(true);f.setSendState('draft');
+  await f.s.run();
+  assert.equal(f.binding().handover,'waiting');assert.equal(f.binding().handoverAttempts,1);assert.deepEqual(f.handovers(),[]);
+  assert.ok(f.calls.includes('close'));
 });
