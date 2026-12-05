@@ -115,6 +115,7 @@ export interface AppConfig {
   pcCodexTasks?: boolean;
   pcCodexTasksConfirm?: boolean;
   pcCodexTasksAutoResume?: boolean;
+  pcCodexTasksAntigravity?: boolean;
   pcWidgetProbes?: boolean;
   /**
    * Open Codex tasks in ChatGPT Temporary Chats instead of regular saved chats. Off by default
@@ -252,6 +253,7 @@ export function defaultConfig(mode: RuntimeMode = "browser-only"): AppConfig {
     pcCodexTasks: false,
     pcCodexTasksConfirm: false,
     pcCodexTasksAutoResume: true,
+    pcCodexTasksAntigravity: false,
     controlToken: randomBytes(32).toString("base64url"),
     runtimeCommand: currentRuntimeCommand(),
   };
@@ -442,7 +444,7 @@ function parseConfig(value: unknown, path: string): AppConfig {
   if (parsed.pcFullAccess !== undefined && typeof parsed.pcFullAccess !== 'boolean') {
     throw new Error(`Invalid pcFullAccess in ${path}`);
   }
-  for (const key of ['pcCodexTasks', 'pcCodexTasksConfirm', 'pcCodexTasksAutoResume'] as const) {
+  for (const key of ['pcCodexTasks', 'pcCodexTasksConfirm', 'pcCodexTasksAutoResume', 'pcCodexTasksAntigravity'] as const) {
     if (parsed[key] !== undefined && typeof parsed[key] !== 'boolean') throw new Error(`Invalid ${key} in ${path}`);
   }
   if (parsed.pcWidgetProbes !== undefined && typeof parsed.pcWidgetProbes !== 'boolean') {
@@ -584,6 +586,7 @@ function parseConfig(value: unknown, path: string): AppConfig {
     pcCodexTasks: parsed.purpose !== 'dev-harness' && parsed.pcCodexTasks === true,
     pcCodexTasksConfirm: parsed.purpose !== 'dev-harness' && parsed.pcCodexTasksConfirm === true,
     pcCodexTasksAutoResume: parsed.purpose !== 'dev-harness' && parsed.pcCodexTasksAutoResume !== false,
+    pcCodexTasksAntigravity: parsed.purpose !== 'dev-harness' && parsed.pcCodexTasksAntigravity === true,
     appName: expectedAppName,
     automaticAppName,
     manualAppName,

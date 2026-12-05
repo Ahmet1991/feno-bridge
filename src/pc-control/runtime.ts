@@ -77,6 +77,7 @@ export function createDefaultPcRuntime(){
         {...loadConfig(),subagentProtocol:'compatibility-v1'},readCodexModelContextOverride()),
       port:()=>loadConfig().port,
       confirmRequired:()=>loadConfig().pcCodexTasksConfirm===true,
+      defaultWorker:()=>loadConfig().pcCodexTasksAntigravity===true?'antigravity':'codex',
     }):undefined;
   const host=createLocalPcHost(authorizer,{
     codexTasks,

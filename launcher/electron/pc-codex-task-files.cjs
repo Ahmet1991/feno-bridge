@@ -12,7 +12,7 @@ const readJson=(files,target)=>JSON.parse(files.readPrivateFile(target,16384).to
 // loaded PC. A record whose file is unchanged (same size and times) is served from memory, the task
 // directory is re-verified when it changes or once a minute, and a live process is re-inspected every 10 s.
 const caches=new WeakMap(),DIRECTORY_CHECK_MS=60000,PROCESS_CHECK_MS=10000;
-function cacheFor(files){let c=caches.get(files);if(!c){c={directories:new Map(),records:new Map(),processes:new Map()};caches.set(files,c);}return c;}
+function cacheFor(files){let c=caches.get(files);if(!c){c={directories:new Map(),records:new Map(),processes:new Map(),logs:new Map()};caches.set(files,c);}return c;}
 const signature=st=>st.size+':'+st.mtimeMs+':'+st.ctimeMs+':'+st.ino;
 function statSignature(target){try{return signature(fs.statSync(target));}catch{return null;}}
 function readRecord(files,directory,id){
@@ -35,6 +35,8 @@ function validateRecord(r,id){
     ||(r.resultSeenAt!==undefined&&(!Number.isSafeInteger(r.resultSeenAt)||r.resultSeenAt<0))
     ||(r.timeoutMinutes!==undefined&&(!Number.isInteger(r.timeoutMinutes)||r.timeoutMinutes<1||r.timeoutMinutes>240))
     ||(r.worker!==undefined&&r.worker!=='codex'&&r.worker!=='antigravity')
+    ||(r.activity!==undefined&&(typeof r.activity!=='string'||r.activity.length>200))
+    ||(r.activityAt!==undefined&&(!Number.isSafeInteger(r.activityAt)||r.activityAt<0))
     ||(r.logFirstCursor!==undefined&&(!Number.isSafeInteger(r.logFirstCursor)||r.logFirstCursor<0)))throw Error('Invalid Codex task record');
   return r;
 }
@@ -107,4 +109,16 @@ function respond(files,directory,request,approved,now=Date.now()){
   files.writePrivateAtomic(taskPath(directory,request.taskId,'approval.response'),Buffer.from(JSON.stringify({taskId:request.taskId,approved:approved===true})));
   return true;
 }
-module.exports={codexTaskDirectory,readRecord,records,runningRecords,requestCancel,pendingApprovals,respond};
+function tailLogLines(files,directory,id,maxLines=30){
+  const target=taskPath(directory,id,'log.txt');
+  if(!fs.existsSync(target))return [];
+  const limit=Math.max(1,Math.min(200,Number.isInteger(maxLines)?maxLines:30));
+  const c=cacheFor(files),sig=statSignature(target),hit=c.logs.get(target);
+  if(sig&&hit&&hit.sig===sig&&hit.limit>=limit)return hit.lines.slice(-limit);
+  const content=files.readPrivateFile(target,2*1024*1024).toString('utf8');
+  const all=content?(content.endsWith('\n')?content.slice(0,-1):content).split('\n'):[];
+  const lines=all.slice(-limit);
+  if(sig)c.logs.set(target,{sig,limit,lines});
+  return [...lines];
+}
+module.exports={codexTaskDirectory,readRecord,records,runningRecords,requestCancel,pendingApprovals,respond,tailLogLines};

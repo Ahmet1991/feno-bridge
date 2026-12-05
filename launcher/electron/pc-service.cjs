@@ -11,7 +11,8 @@ const {createPcHeartbeatGuard,transient,errorDetail,safeCode}=require('./pc-hear
 const {createPcDevRetirementStore}=require('./pc-dev-retirement.cjs');
 const {pcRuntimePaths}=require('./pc-runtime-paths.cjs');
 const {createChromeBroker}=require('./chrome-broker.cjs');
-const {codexTaskDirectory,records:taskRecords,runningRecords,requestCancel,pendingApprovals,respond}=require('./pc-codex-task-files.cjs');
+const {codexTaskDirectory,records:taskRecords,runningRecords,requestCancel,pendingApprovals,respond,tailLogLines}=require('./pc-codex-task-files.cjs');
+const {resolveAntigravityExecutable,createAntigravityQuotaTracker}=require('./pc-antigravity.cjs');
 const {createAutoResume,conversation,chatProbeCode,projectChatsCode,receiptProbeCode}=require('./auto-resume.cjs');
 const deny=()=>new Error('pc_access_denied');
 async function listWindowsFixedDrives(){
@@ -24,13 +25,13 @@ function readPcConfig(configPath){
   const raw=fs.readFileSync(configPath,'utf8');
   if(Buffer.byteLength(raw)>256*1024)throw deny();
   const json=JSON.parse(raw.replace(/^\uFEFF/,''));
-  if(!json||typeof json!=='object'||Array.isArray(json)||['pcFullAccess','pcCodexTasks','pcCodexTasksConfirm','pcCodexTasksAutoResume'].some(key=>json[key]!==undefined&&typeof json[key]!=='boolean'))throw deny();
+  if(!json||typeof json!=='object'||Array.isArray(json)||['pcFullAccess','pcCodexTasks','pcCodexTasksConfirm','pcCodexTasksAutoResume','pcCodexTasksAntigravity'].some(key=>json[key]!==undefined&&typeof json[key]!=='boolean'))throw deny();
   return json;
 }
 const readFullFlag=configPath=>readPcConfig(configPath).pcFullAccess===true;
 function writeTaskFlag(configPath,key,value){
   const config=readPcConfig(configPath);
-  if(!['pcCodexTasks','pcCodexTasksConfirm','pcCodexTasksAutoResume'].includes(key)||typeof value!=='boolean'||config.purpose==='dev-harness')throw deny();
+  if(!['pcCodexTasks','pcCodexTasksConfirm','pcCodexTasksAutoResume','pcCodexTasksAntigravity'].includes(key)||typeof value!=='boolean'||config.purpose==='dev-harness')throw deny();
   config[key]=value;
   const stage=path.join(path.dirname(configPath),'.pc-codex-tasks-'+randomUUID()+'.tmp');
   const bom=fs.readFileSync(configPath,'utf8').startsWith('\uFEFF')?'\uFEFF':'';
@@ -193,16 +194,19 @@ function createAutoResumeAutoArmer({activeTasks,endedTasks=()=>[],enabled,author
   return ()=>{if(!pending){pending=poll().catch(()=>{}).finally(()=>{pending=null;});}return pending;};
 }
 function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now,confirmLocally,confirmRetirementLocally,confirmCodexTaskLocally,audit=()=>{},testPeerEvidence,chromeOptions,
-  fullAccessConfigPath=path.join(profile.coreHome,'config.json'),listFixedDriveRoots=listWindowsFixedDrives}){
+  fullAccessConfigPath=path.join(profile.coreHome,'config.json'),listFixedDriveRoots=listWindowsFixedDrives,
+  resolveAntigravity=resolveAntigravityExecutable,execAntigravityUsage}){
   const policy=pcPolicyForProfile(profile),layout=pcRuntimePaths({coreHome:profile.coreHome,profileId:policy.profileId,sharedDirectory});
   let channel,controller,peers,retirementStore,scope,timer,guard,lastAutoStop,started=false,initialized=false,stopped=false,retirementPending=false;
   let heartbeatPending,chromeBroker,chromeReady=false,autoResume,autoArm;
   let taskFiles;
   const taskDirectory=codexTaskDirectory(layout.directory),approvalDialogs=new Map();
+  const antigravityQuota=createAntigravityQuotaTracker({resolveExecutable:resolveAntigravity,...(execAntigravityUsage?{execUsage:execAntigravityUsage}:{}),clock});
+  let activeAntigravityIds=new Set();
   function taskFlags(){
-    if(policy.profileId!=='pc2-normal')return {pcCodexTasks:false,pcCodexTasksConfirm:false,pcCodexTasksAutoResume:false};
-    try{const c=readPcConfig(fullAccessConfigPath);return {pcCodexTasks:c.purpose!=='dev-harness'&&c.pcCodexTasks===true,pcCodexTasksConfirm:c.purpose!=='dev-harness'&&c.pcCodexTasksConfirm===true,pcCodexTasksAutoResume:c.purpose!=='dev-harness'&&c.pcCodexTasksAutoResume!==false};}
-    catch{return {pcCodexTasks:false,pcCodexTasksConfirm:false,pcCodexTasksAutoResume:false};}
+    if(policy.profileId!=='pc2-normal')return {pcCodexTasks:false,pcCodexTasksConfirm:false,pcCodexTasksAutoResume:false,pcCodexTasksAntigravity:false};
+    try{const c=readPcConfig(fullAccessConfigPath);return {pcCodexTasks:c.purpose!=='dev-harness'&&c.pcCodexTasks===true,pcCodexTasksConfirm:c.purpose!=='dev-harness'&&c.pcCodexTasksConfirm===true,pcCodexTasksAutoResume:c.purpose!=='dev-harness'&&c.pcCodexTasksAutoResume!==false,pcCodexTasksAntigravity:c.purpose!=='dev-harness'&&c.pcCodexTasksAntigravity===true};}
+    catch{return {pcCodexTasks:false,pcCodexTasksConfirm:false,pcCodexTasksAutoResume:false,pcCodexTasksAntigravity:false};}
   }
   function allowAllSupported(){try{return process.platform==='win32'&&policy.profileId==='pc2-normal'&&readPcConfig(fullAccessConfigPath).purpose!=='dev-harness';}catch{return false;}}
   function activeTasks(){return policy.profileId==='pc2-normal'&&taskFiles?runningRecords(taskFiles,taskDirectory,clock()):[];}
@@ -282,7 +286,15 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
     if(heartbeatPending)return heartbeatPending;
     const pulse=(async()=>{
       await reconcileFullAccess(force);
-      if(started&&!stopped){await guard.heartbeatAsync();pollTaskApprovals();if(autoArm)void autoArm();}
+      if(started&&!stopped){
+        await guard.heartbeatAsync();pollTaskApprovals();if(autoArm)void autoArm();
+        if(policy.profileId==='pc2-normal'){
+          const nextAgy=new Set(activeTasks().filter(t=>t.worker==='antigravity').map(t=>t.taskId));
+          const agyFinished=[...activeAntigravityIds].some(id=>!nextAgy.has(id));
+          activeAntigravityIds=nextAgy;
+          if(agyFinished)void antigravityQuota.refresh({force:true});
+        }
+      }
     })();
     heartbeatPending=pulse;
     void pulse.finally(()=>{if(heartbeatPending===pulse)heartbeatPending=undefined;}).catch(()=>{});
@@ -353,7 +365,10 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
       let dev;
       if(started&&guardState?.coordinationReady)try{dev=peers.observe().peers.find(p=>p.profileId==='pc2-dev');}catch{}
       const devMode=dev?.reason==='not-installed'?'not-installed':dev?.reason==='retired'?'retired':dev?.reason==='running'?'running':dev?.verified&&dev.protocol==='pc-host-control-v1'?'compatible':'unverified';
+      const antigravityInstalled=policy.profileId==='pc2-normal'&&Boolean(resolveAntigravity());
+      if(antigravityInstalled&&started&&!stopped)void antigravityQuota.refresh();
       return {...state,...taskFlags(),profileId:policy.profileId,permissionDetails:policy.permissionDetails,applicationCatalog:PC_ALLOWED_APPLICATIONS,
+        antigravityInstalled,antigravityQuota:policy.profileId==='pc2-normal'?antigravityQuota.current():null,
         fullAccess:state.enabled===true&&scope?.fullAccess===true,
         coordinationReady:guardState?.coordinationReady===true,lastAutoStop,
         devMode,devRetired:retirementStore?.read()===true,
@@ -379,7 +394,15 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
       writeTaskFlag(fullAccessConfigPath,key,value);await heartbeat();return service.status();
     },
     activeCodexTaskCount:()=>activeTasks().length,
-    listCodexTasks:()=>activeTasks().map(({taskId,title,worker,startedAt,subagentsStarted})=>({taskId,title,worker:worker==='antigravity'?'antigravity':'codex',startedAt,subagentsStarted})),
+    listCodexTasks:()=>activeTasks().map(({taskId,title,worker,startedAt,subagentsStarted,activity,activityAt})=>({
+      taskId,title,worker:worker==='antigravity'?'antigravity':'codex',startedAt,subagentsStarted,
+      ...(activity?{activity}:{}),...(activityAt!==undefined?{activityAt}:{}),
+    })),
+    readCodexTaskLogs(id,limit=30){
+      if(!started||stopped||policy.profileId!=='pc2-normal'||!taskFiles)throw deny();
+      return tailLogLines(taskFiles,taskDirectory,id,limit);
+    },
+    refreshAntigravityQuota:(opts)=>policy.profileId==='pc2-normal'?antigravityQuota.refresh(opts):Promise.resolve(null),
     stopCodexTask(id){if(!started||stopped||policy.profileId!=='pc2-normal')throw deny();requestCancel(taskFiles,taskDirectory,id,clock());return true;},
     autoResumeStatus(){return autoResume?.status()||null;},
     autoResumeStatusAll(){return autoResume?.statusAll()||[];},
@@ -460,6 +483,7 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
     assertCanExit(){if(controller?.status().persistentRevocationPending)throw new Error('pc_persistent_revocation_pending');},
     suspend(){
       if(stopped)return;stopped=true;
+      antigravityQuota.close();
       if(timer)clearInterval(timer);timer=undefined;scope=undefined;started=false;
       for(const abort of approvalDialogs.values())abort.abort();
       autoResume?.close();autoResume=undefined;
@@ -478,6 +502,7 @@ function registerPcIpc({register,getMainWindow,rendererNavigationAllowed,getServ
   register('launcher:pc-status',event=>{trusted(event);return getService()?.status()||{enabled:false,available:false,roots:[],permissions:[],allowedApps:[]};});
   register('launcher:pc-codex-task-flag',(event,key,value)=>{trusted(event);const service=getService();if(!service)throw deny();return service.setCodexTaskFlag(key,value);});
   register('launcher:pc-codex-tasks',event=>{trusted(event);return getService()?.listCodexTasks()||[];});
+  register('launcher:pc-codex-task-logs',(event,id)=>{trusted(event);const service=getService();if(!service||typeof id!=='string')throw deny();return service.readCodexTaskLogs(id);});
   register('launcher:pc-codex-task-stop',(event,id)=>{trusted(event);const service=getService();if(!service||typeof id!=='string')throw deny();return service.stopCodexTask(id);});
   register('launcher:pc-auto-resume-status',event=>{trusted(event);return getService()?.autoResumeStatus()||null;});
   register('launcher:pc-auto-resume-disable',event=>{trusted(event);return getService()?.autoResumeDisable()||false;});

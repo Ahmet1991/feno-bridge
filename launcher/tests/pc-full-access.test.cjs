@@ -69,15 +69,18 @@ windowsTest('DEV profile ignores pcFullAccess even when the DEV config contains 
   finally{service.suspend();}
 });
 windowsTest('task switch regenerates full grant, and selective grant needs explicit permission and removes it when switched off',async()=>{
-  const f=fixture(),service=f.make();
+  const f=fixture(),service=f.make({resolveAntigravity:()=>'C:\\agy\\agy.exe',execAntigravityUsage:async()=>({stdout:'Gemini Models\tFive Hour Limit Remaining\t82%\t2026-12-05T11:53:37Z\n',stderr:''})});
   try{
     service.start();await service.heartbeat();
-    assert.equal(service.status().pcCodexTasks,false);assert.equal(service.status().pcCodexTasksConfirm,false);
+    assert.equal(service.status().pcCodexTasks,false);assert.equal(service.status().pcCodexTasksConfirm,false);assert.equal(service.status().pcCodexTasksAntigravity,false);
+    assert.equal(service.status().antigravityInstalled,true);
     assert.ok(!service.status().permissions.includes('codex.tasks'));
     await service.setCodexTaskFlag('pcCodexTasks',true);
     assert.ok(service.status().permissions.includes('codex.tasks'));
     await service.setCodexTaskFlag('pcCodexTasksConfirm',true);
     assert.equal(service.status().pcCodexTasksConfirm,true);
+    await service.setCodexTaskFlag('pcCodexTasksAntigravity',true);
+    assert.equal(service.status().pcCodexTasksAntigravity,true);
     await service.setCodexTaskFlag('pcCodexTasks',false);
     assert.ok(!service.status().permissions.includes('codex.tasks'));
     service.disableFullAccess();

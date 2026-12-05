@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{randomUUID}=require('node:crypto');
-const {codexTaskDirectory,readRecord,records,runningRecords,requestCancel,pendingApprovals,respond}=require('../electron/pc-codex-task-files.cjs');
+const {codexTaskDirectory,readRecord,records,runningRecords,requestCancel,pendingApprovals,respond,tailLogLines}=require('../electron/pc-codex-task-files.cjs');
 const {RuntimeSupervisor}=require('../electron/runtime-supervisor.cjs');
 test('activity accepts fresh live running task, excludes stale, dead, reused PID and terminal records',()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'pc-codex-activity-')),directory=codexTaskDirectory(root),now=Date.now();
@@ -38,7 +38,8 @@ test('task records accept legacy state and validate optional resume metadata',()
   assert.deepEqual(read({...record,timeoutMinutes:240}),{...record,timeoutMinutes:240});
   assert.deepEqual(read({...record,worker:'codex'}),{...record,worker:'codex'});
   assert.deepEqual(read({...record,worker:'antigravity'}),{...record,worker:'antigravity'});
-  for(const invalid of [{worker:'gemini'},{worker:123},{timeoutMinutes:0},{timeoutMinutes:241},{timeoutMinutes:'60'},{timeoutMinutes:1.5},{resultSeenAt:-1},{resultSeenAt:'3'},{resultSeenAt:1.5},{sessionId:42},{sessionId:'missing'},{attempts:-1},{attempts:0.5},{attempts:'1'}]){
+  assert.deepEqual(read({...record,activity:'Dosya okunuyor: README.md',activityAt:5}),{...record,activity:'Dosya okunuyor: README.md',activityAt:5});
+  for(const invalid of [{worker:'gemini'},{worker:123},{activity:123},{activity:'x'.repeat(201)},{activityAt:-1},{activityAt:1.5},{activityAt:'5'},{timeoutMinutes:0},{timeoutMinutes:241},{timeoutMinutes:'60'},{timeoutMinutes:1.5},{resultSeenAt:-1},{resultSeenAt:'3'},{resultSeenAt:1.5},{sessionId:42},{sessionId:'missing'},{attempts:-1},{attempts:0.5},{attempts:'1'}]){
     assert.throws(()=>read({...record,...invalid}),/Invalid Codex task record/);
   }
 });
@@ -93,5 +94,22 @@ test('a changed task record is read again and a removed one is dropped from memo
     fs.rmSync(folder,{recursive:true,force:true});
     assert.deepEqual(records(files,directory),[]);
     assert.ok(asserts>=1&&asserts<=3);
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+test('tailLogLines returns the last N lines and refreshes only when log.txt changes',()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'pc-codex-tail-'));
+  const directory=codexTaskDirectory(root),taskId=randomUUID(),folder=path.join(directory,taskId),logPath=path.join(folder,'log.txt');
+  let reads=0;
+  const files={readPrivateFile:target=>{reads++;return fs.readFileSync(target);}};
+  try{
+    fs.mkdirSync(folder,{recursive:true});
+    assert.deepEqual(tailLogLines(files,directory,taskId,30),[]);
+    fs.writeFileSync(logPath,Array.from({length:40},(_,i)=>`satır ${i+1}`).join('\n')+'\n','utf8');
+    const first=tailLogLines(files,directory,taskId,30);
+    assert.equal(first.length,30);assert.equal(first[0],'satır 11');assert.equal(first[29],'satır 40');assert.equal(reads,1);
+    const second=tailLogLines(files,directory,taskId,30);
+    assert.deepEqual(second,first);assert.equal(reads,1);
+    fs.writeFileSync(logPath,'yeni satır\n','utf8');
+    assert.deepEqual(tailLogLines(files,directory,taskId,30),['yeni satır']);assert.equal(reads,2);
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });

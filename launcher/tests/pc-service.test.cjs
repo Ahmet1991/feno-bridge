@@ -155,10 +155,11 @@ windowsTest('allow all requires trusted local confirmation, enables config and f
   for(const name of ['home','ui'])fs.mkdirSync(path.join(root,name));
   const profile={kind:'production',coreHome:path.join(root,'home'),userData:path.join(root,'ui')};
   const configPath=path.join(profile.coreHome,'config.json');
-  const original={pcFullAccess:false,pcCodexTasks:false,pcCodexTasksAutoResume:false,pcCodexTasksConfirm:true};
+  const original={pcFullAccess:false,pcCodexTasks:false,pcCodexTasksAutoResume:false,pcCodexTasksConfirm:true,pcCodexTasksAntigravity:true};
   fs.writeFileSync(configPath,JSON.stringify(original));
   const service=createPcLauncherService({profile,bunPath,sharedDirectory:path.join(root,'coord'),confirmLocally:async()=>false,
-    listFixedDriveRoots:async()=>[path.parse(root).root],chromeOptions:{directory:path.join(root,'chrome'),version:'test'}});
+    listFixedDriveRoots:async()=>[path.parse(root).root],chromeOptions:{directory:path.join(root,'chrome'),version:'test'},
+    resolveAntigravity:()=>null});
   const handlers=new Map(),frame={url:'file:///trusted/index.html'},webContents={mainFrame:frame},win={webContents,isDestroyed:()=>false};
   let response=0,dialogs=0;
   registerPcIpc({register:(name,fn)=>handlers.set(name,fn),getMainWindow:()=>win,rendererNavigationAllowed:url=>url===frame.url,getService:()=>service,
@@ -172,8 +173,8 @@ windowsTest('allow all requires trusted local confirmation, enables config and f
     await allow(event);assert.deepEqual(JSON.parse(fs.readFileSync(configPath,'utf8')),original);
     assert.equal(service.status().fullAccess,false);assert.equal(service.status().chrome.enabled,false);
     response=1;const result=await allow(event);
-    assert.deepEqual(JSON.parse(fs.readFileSync(configPath,'utf8')),{pcFullAccess:true,pcCodexTasks:true,pcCodexTasksAutoResume:true,pcCodexTasksConfirm:false});
-    assert.equal(result.fullAccess,true);assert.equal(result.chrome.enabled,true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(configPath,'utf8')),{pcFullAccess:true,pcCodexTasks:true,pcCodexTasksAutoResume:true,pcCodexTasksConfirm:false,pcCodexTasksAntigravity:true});
+    assert.equal(result.fullAccess,true);assert.equal(result.chrome.enabled,true);assert.equal(result.pcCodexTasksAntigravity,true);assert.equal(result.antigravityInstalled,false);
     assert.ok(result.permissions.includes('codex.tasks'));assert.ok(result.permissions.includes('chrome.user'));
     assert.equal(dialogs,2);
   }finally{service.suspend();}
@@ -362,4 +363,63 @@ test('discovery retries a project page that is still loading and a close the ext
     }});
   await poll();
   assert.deepEqual(calls,['tabs','open','js','js','navigate','js','close','close']);
+});
+
+test('codex task logs IPC is restricted to the trusted main frame',()=>{
+  const {registerPcIpc}=require('../electron/pc-service.cjs');
+  const handlers=new Map(),frame={url:'file:///trusted/index.html'},webContents={mainFrame:frame},win={webContents,isDestroyed:()=>false};
+  const requested=[];
+  registerPcIpc({register:(name,fn)=>handlers.set(name,fn),getMainWindow:()=>win,rendererNavigationAllowed:url=>url===frame.url,
+    getService:()=>({readCodexTaskLogs:id=>{requested.push(id);return ['Dosya okunuyor: README.md'];}}),dialog:{}});
+  const logs=handlers.get('launcher:pc-codex-task-logs');
+  assert.throws(()=>logs({sender:{},senderFrame:frame},'id-1'),/pc_access_denied/);
+  assert.throws(()=>logs({sender:webContents,senderFrame:frame},123),/pc_access_denied/);
+  assert.deepEqual(logs({sender:webContents,senderFrame:frame},'id-1'),['Dosya okunuyor: README.md']);
+  assert.deepEqual(requested,['id-1']);
+});
+
+windowsTest('Antigravity quota refreshes at most once per 5 minutes and immediately when an Antigravity task finishes',async()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'pc-agy-quota-'));
+  for(const name of ['home','ui'])fs.mkdirSync(path.join(root,name));
+  const profile={kind:'production',coreHome:path.join(root,'home'),userData:path.join(root,'ui')};
+  const {createPcLauncherService}=require('../electron/pc-service.cjs');
+  const {codexTaskDirectory}=require('../electron/pc-codex-task-files.cjs');
+  let now=1_000_000,calls=0;
+  const service=createPcLauncherService({
+    profile,bunPath,sharedDirectory:path.join(root,'coord'),clock:()=>now,confirmLocally:async()=>false,
+    resolveAntigravity:()=>'C:\\agy\\agy.exe',
+    execAntigravityUsage:async()=>{calls++;return {stdout:`Gemini Models\tFive Hour Limit Remaining\t${85-calls}%\t2026-12-05T11:53:37Z\n`,stderr:''};},
+  });
+  service.start();
+  try{
+    service.status();
+    await new Promise(r=>setTimeout(r,20));
+    assert.equal(calls,1);
+    assert.equal(service.status().antigravityQuota.fiveHourPercent,84);
+    now+=60_000;
+    service.status();
+    await new Promise(r=>setTimeout(r,20));
+    assert.equal(calls,1);
+
+    const {getNativeSecurityContext,createPrivateFileAccess}=require('../electron/private-acl.cjs');
+    const priv=createPrivateFileAccess(getNativeSecurityContext({bunPath}).userSid,{bunPath});
+    const taskId='11111111-2222-4333-8444-555555555555';
+    const tasksRoot=codexTaskDirectory(path.join(profile.coreHome,'runtime','pc2-normal'));
+    const taskDir=path.join(tasksRoot,taskId);
+    priv.ensurePrivateDirectory(tasksRoot);
+    priv.ensurePrivateDirectory(taskDir);
+    const writeState=state=>priv.writePrivateAtomic(path.join(taskDir,'state.json'),Buffer.from(JSON.stringify({
+      taskId,title:'agy',worker:'antigravity',state,pid:process.pid,startedAt:now-1000,updatedAt:now,endedAt:state==='running'?null:now,subagentsStarted:0,
+    })));
+    writeState('running');
+    await service.heartbeat();
+    assert.equal(calls,1);
+
+    now+=5000;
+    writeState('completed');
+    await service.heartbeat();
+    await new Promise(r=>setTimeout(r,20));
+    assert.equal(calls,2);
+    assert.equal(service.status().antigravityQuota.fiveHourPercent,83);
+  }finally{service.suspend();fs.rmSync(root,{recursive:true,force:true});}
 });

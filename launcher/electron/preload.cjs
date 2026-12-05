@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld("codexWebLauncher", {
   pcStatus: () => ipcRenderer.invoke("launcher:pc-status"),
   pcCodexTaskFlag: (key,value) => ipcRenderer.invoke("launcher:pc-codex-task-flag",key,value),
   pcCodexTasks: () => ipcRenderer.invoke("launcher:pc-codex-tasks"),
+  pcCodexTaskLogs: id => ipcRenderer.invoke("launcher:pc-codex-task-logs",id),
   pcCodexTaskStop: id => ipcRenderer.invoke("launcher:pc-codex-task-stop",id),
   pcAutoResumeStatus: () => ipcRenderer.invoke("launcher:pc-auto-resume-status"),
   pcAutoResumeArm: (taskId,url) => ipcRenderer.invoke("launcher:pc-auto-resume-arm",taskId,url),

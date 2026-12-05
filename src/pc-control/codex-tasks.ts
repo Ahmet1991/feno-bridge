@@ -6,6 +6,8 @@ import {StringDecoder} from 'node:string_decoder';
 import {PcOperationError,invalidPcArgument} from './errors';
 import {PcAccessDeniedError} from './authorization';
 import {createPcJobLog,pagePcJobLog,redactPcText} from './job-logs';
+import {createAntigravityStreamParser} from './antigravity-stream';
+export {ANTIGRAVITY_ACTIVITY_MAX_CHARS,createAntigravityStreamParser,sanitizeAntigravityActivity,type AntigravityStreamResult} from './antigravity-stream';
 import {spawnContainedWindowsProcess,type PcContainedProcess} from './job-native';
 import type {PcCommandSpec} from './jobs';
 import { NATIVE2_TASK_HEADING } from '../responses/native2-agent-wait';
@@ -20,6 +22,7 @@ export interface CodexTaskRecord {
   taskId:string;title:string;worker?:CodexTaskWorker;state:CodexTaskState;pid:number|null;
   startedAt:number;updatedAt:number;endedAt:number|null;subagentsStarted:number;
   pidStartedAt?:string;logFirstCursor?:number;effort?:CodexTaskEffort;maxSubagents?:number;error?:string;sessionId?:string;attempts?:number;restartResumes?:number;sourceSession?:string;resultSeenAt?:number;timeoutMinutes?:number;
+  activity?:string;activityAt?:number;
   /** Absent on records written before concurrent tasks; such a record conflicts with every project. */
   projectRoot?:string;
   /** Explicit minimum agent starts requested by the task caller; absent on legacy tasks. */
@@ -120,7 +123,7 @@ const ANTIGRAVITY_MODELS:Record<CodexTaskEffort,string>={
   medium:'gemini-4-neon-medium',
   light:'gemini-4-neon-low',
 };
-const ANTIGRAVITY_STDOUT_BYTES=4*1024*1024,ANTIGRAVITY_STDERR_BYTES=256*1024;
+const ANTIGRAVITY_STDERR_BYTES=256*1024;
 const ANTIGRAVITY_AUTH_ERROR=/\b(?:sign\s*in|authentication|not\s+authenticated|unauthenticated)\b/i;
 
 export function buildAntigravityTaskCommand(executable:CodexExecutable,options:{
@@ -136,7 +139,7 @@ export function buildAntigravityTaskCommand(executable:CodexExecutable,options:{
     '-p',prompt,
     '--model',ANTIGRAVITY_MODELS[effort],
     '--dangerously-skip-permissions',
-    '--output-format','json',
+    '--output-format','stream-json',
     '--print-timeout','0',
     '--add-dir',directory,
     ...(sessionId?['--conversation',sessionId]:[]),
@@ -239,7 +242,7 @@ type TaskOptions={
   port:()=>number;isGitRepo?:(root:string)=>boolean;
   spawn?:typeof spawnContainedWindowsProcess;clock?:()=>number;minuteMs?:number;heartbeatMs?:number;
   recoveryPollMs?:number;recoveryTimeoutMs?:number;taskWaitPollMs?:number;stateWriteGraceMs?:number;exitProbeMs?:number;
-  confirmRequired?:()=>boolean;approvalTimeoutMs?:number;approvalPollMs?:number;
+  confirmRequired?:()=>boolean;defaultWorker?:()=>CodexTaskWorker;approvalTimeoutMs?:number;approvalPollMs?:number;
   maxConcurrent?:number;
 };
 const {codexTaskDirectory,readRecord,records}=require('../../launcher/electron/pc-codex-task-files.cjs') as {
@@ -253,12 +256,13 @@ export function readCodexTaskRecord(files:Pick<PrivateFiles,'readPrivateFile'>,f
 }
 function publicRecord(r:CodexTaskRecord){
   const {taskId,title,state,pid,startedAt,updatedAt,endedAt,subagentsStarted}=r;
-  return {taskId,title,worker:r.worker??'codex',state,pid,startedAt,updatedAt,endedAt,subagentsStarted,attempts:r.attempts??0};
+  return {taskId,title,worker:r.worker??'codex',state,pid,startedAt,updatedAt,endedAt,subagentsStarted,attempts:r.attempts??0,
+    ...(r.activity?{activity:r.activity}:{}),...(r.activityAt!==undefined?{activityAt:r.activityAt}:{})};
 }
-function validateInput(input:CodexTaskInput){
+function validateInput(input:CodexTaskInput,defaultWorker?:CodexTaskWorker){
   if(typeof input.title!=='string'||!input.title.trim()||input.title.length>80||input.title.includes('\0'))throw invalidPcArgument('title','length');
   if(typeof input.prompt!=='string'||!input.prompt.trim()||Buffer.byteLength(input.prompt)>65536||input.prompt.includes('\0'))throw invalidPcArgument('prompt','length');
-  const worker:CodexTaskWorker=input.worker??'codex';
+  const worker:CodexTaskWorker=input.worker??defaultWorker??'codex';
   if(!['codex','antigravity'].includes(worker))throw invalidPcArgument('worker','invalid_value');
   const effort=input.effort??'high',rawMaxSubagents=input.maxSubagents??3,timeoutMinutes=input.timeoutMinutes??60;
   if(!['high','medium','light'].includes(effort))throw invalidPcArgument('effort','invalid_value');
@@ -491,7 +495,9 @@ export function createCodexTaskManager(options:TaskOptions){
     try{
       let exhausted=false,lastError='',connectionResumes=0,completionResumed=false;
       let networkBackoffTrace=false,networkBackoffs=0,networkStopped=false;
-      let stdoutChunks:Buffer[]=[],stdoutBytes=0,stderrChunks:Buffer[]=[],stderrBytes=0;
+      let stderrChunks:Buffer[]=[],stderrBytes=0;
+      let streamParser:ReturnType<typeof createAntigravityStreamParser>|undefined;
+      let activityDirty=false;
       const log=createPcJobLog((line,source)=>{
         if(worker!=='codex')return;
         if(/\bcollab: SpawnAgent\b/.test(line))a.record.subagentsStarted++;
@@ -518,31 +524,24 @@ export function createCodexTaskManager(options:TaskOptions){
 
       async function onExit(exitCode:number){
         a.child=undefined;
+        if(worker==='antigravity')streamParser?.end();
         a.log.end();
         if(checkStop(a)){finish(a,a.stop!);return;}
         const resultPath=taskPath(taskId,'son.md');
         let jsonOk=true;
         if(worker==='antigravity'){
-          const rawStdout=Buffer.concat(stdoutChunks).toString('utf8');
           const rawStderr=Buffer.concat(stderrChunks).toString('utf8');
-          let parsed:Record<string,unknown>|undefined;
-          jsonOk=false;
-          try{
-            const value=JSON.parse(rawStdout.trim());
-            if(value&&typeof value==='object'&&!Array.isArray(value)){
-              parsed=value as Record<string,unknown>;
-              jsonOk=typeof parsed.response==='string';
-            }
-          }catch{/* Unparseable JSON falls into the error path below. */}
-          if(parsed&&typeof parsed.conversation_id==='string'&&UUID.test(parsed.conversation_id)){
-            a.record.sessionId=parsed.conversation_id;
+          const parsed=streamParser?.result();
+          jsonOk=Boolean(parsed?.hasResultEvent&&typeof parsed.response==='string');
+          if(parsed?.conversationId&&UUID.test(parsed.conversationId)){
+            a.record.sessionId=parsed.conversationId;
           }
           if(parsed&&typeof parsed.response==='string'){
             write('son.md',parsed.response);
           }
-          const jsonError=typeof parsed?.error==='string'?parsed.error:'';
+          const jsonError=parsed?.error??'';
           const jsonFailed=!jsonOk||(typeof parsed?.status==='string'&&['error','failed'].includes(parsed.status.toLowerCase()));
-          if((exitCode!==0||jsonFailed)&&ANTIGRAVITY_AUTH_ERROR.test([rawStderr,rawStdout,jsonError].join('\n'))){
+          if((exitCode!==0||jsonFailed)&&ANTIGRAVITY_AUTH_ERROR.test([rawStderr,parsed?.nonJsonText??'',jsonError].join('\n'))){
             finish(a,'failed','pc_antigravity_not_signed_in');return;
           }
           if(exitCode===0&&!jsonOk){
@@ -612,13 +611,19 @@ export function createCodexTaskManager(options:TaskOptions){
           ? buildAntigravityTaskCommand(executable,{directory,effort,sessionId})
           : buildCodexTaskCommand(executable,{...codexOptions!,sessionId});
         exhausted=false;lastError='';networkBackoffTrace=false;networkBackoffs=0;networkStopped=false;
-        stdoutChunks=[];stdoutBytes=0;stderrChunks=[];stderrBytes=0;
+        stderrChunks=[];stderrBytes=0;
+        streamParser=worker==='antigravity'?createAntigravityStreamParser({
+          projectRoot:c.projectRoot,
+          onSessionId:id=>{if(!a.record.sessionId&&UUID.test(id))a.record.sessionId=id;},
+          onActivity:line=>{
+            a.record.activity=line;
+            a.record.activityAt=clock();
+            activityDirty=true;
+            log.stdout.write(Buffer.from(line+'\n','utf8'));
+          },
+        }):undefined;
         const onStdout=worker==='antigravity'?(chunk:Buffer)=>{
-          if(stdoutBytes<ANTIGRAVITY_STDOUT_BYTES){
-            const take=chunk.subarray(0,ANTIGRAVITY_STDOUT_BYTES-stdoutBytes);
-            stdoutChunks.push(Buffer.from(take));stdoutBytes+=take.length;
-          }
-          log.stdout.write(chunk);
+          streamParser!.write(chunk);
         }:log.stdout.write;
         const onStderr=worker==='antigravity'?(chunk:Buffer)=>{
           if(stderrBytes<ANTIGRAVITY_STDERR_BYTES){
@@ -657,7 +662,7 @@ export function createCodexTaskManager(options:TaskOptions){
               // backoff run, then retire the contained process and wait for exit proof.
               networkStopped=true;a.child.terminate();
             }
-            if(clock()-lastFlush>=(options.heartbeatMs??5000)){flush(a);lastFlush=clock();writeFailedSince=undefined;}
+            if(clock()-lastFlush>=(options.heartbeatMs??5000)||(activityDirty&&clock()-lastFlush>=Math.min(1000,options.heartbeatMs??5000))){flush(a);activityDirty=false;lastFlush=clock();writeFailedSince=undefined;}
           }catch{
             // A briefly locked state file must not end a running task; stop only when writes stay impossible.
             const now=clock();writeFailedSince??=now;
@@ -669,7 +674,7 @@ export function createCodexTaskManager(options:TaskOptions){
     }finally{held?.close();}
   }
   async function start(input:CodexTaskInput,guard:()=>void=()=>{},canResume:()=>boolean=()=>{guard();return true;}){
-    const config=validateInput(input);
+    const config=validateInput(input,options.defaultWorker?.());
     if(!statSync(input.projectRoot).isDirectory())throw new PcAccessDeniedError();
     for(const a of active.values())if(a.unconfirmed)try{releaseIfExited(a);}catch{/* Still busy. */}
     const generation=interruptGeneration,interrupted=()=>interruptGeneration!==generation;

@@ -190,12 +190,13 @@ function managedTunnelConnectArgs(config, invocation) {
 
 function validateConfig(config, descriptorPath, platform = process.platform, launcherProfile = "production") {
   if (!config || config.version !== 3) throw new Error("Runtime configuration is missing or unsupported");
-  for (const key of ['pcCodexTasks','pcCodexTasksConfirm','pcCodexTasksAutoResume']) {
+  for (const key of ['pcCodexTasks','pcCodexTasksConfirm','pcCodexTasksAutoResume','pcCodexTasksAntigravity']) {
     if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new Error(`Invalid ${key}`);
   }
   config.pcCodexTasks=launcherProfile==='production'&&config.pcCodexTasks===true;
   config.pcCodexTasksConfirm=launcherProfile==='production'&&config.pcCodexTasksConfirm===true;
   config.pcCodexTasksAutoResume=launcherProfile==='production'&&config.pcCodexTasksAutoResume!==false;
+  config.pcCodexTasksAntigravity=launcherProfile==='production'&&config.pcCodexTasksAntigravity===true;
   if (launcherProfile === "development") {
     if (config.purpose !== "dev-harness") {
       throw new Error("DEV launcher refuses a configuration that is not marked dev-harness");

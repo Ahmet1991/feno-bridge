@@ -132,8 +132,9 @@ export interface LauncherSnapshot {
 
 export interface LauncherApi {
   pcStatus():Promise<PcControlStatus>;
-  pcCodexTaskFlag(key:'pcCodexTasks'|'pcCodexTasksConfirm'|'pcCodexTasksAutoResume',value:boolean):Promise<PcControlStatus>;
+  pcCodexTaskFlag(key:'pcCodexTasks'|'pcCodexTasksConfirm'|'pcCodexTasksAutoResume'|'pcCodexTasksAntigravity',value:boolean):Promise<PcControlStatus>;
   pcCodexTasks():Promise<PcCodexTaskActivity[]>;
+  pcCodexTaskLogs?(id:string):Promise<string[]>;
   pcCodexTaskStop(id:string):Promise<boolean>;
   pcAutoResumeStatus?():Promise<PcAutoResumeBinding|null>;
   pcAutoResumeArm?(taskId:string,url:string):Promise<PcAutoResumeBinding>;
@@ -210,12 +211,16 @@ export interface LauncherApi {
 }
 
 export type PcCorePermission='files.read'|'files.write'|'jobs'|'terminal.exec'|'screen.read'|'desktop.input'|'desktop.advanced'|'apps.launch'|'screen.full'|'adb'|'runner'|'browser'|'chrome.user'|'codex.tasks';
-export interface PcCodexTaskActivity {taskId:string;title:string;worker?:'codex'|'antigravity';startedAt:number;subagentsStarted:number}
+export type AntigravityQuota=
+  | {fiveHourPercent:number|null;fiveHourResetAt:string|null;weeklyPercent:number|null;weeklyResetAt:string|null;checkedAt:number}
+  | {error:'not_signed_in'|'not_installed'|'failed'};
+export interface PcCodexTaskActivity {taskId:string;title:string;worker?:'codex'|'antigravity';startedAt:number;subagentsStarted:number;activity?:string;activityAt?:number}
 export interface PcAutoResumeBinding {taskId:string;url:string;tabId:number;expiresAt:number;delivery:'pending'|'claimed'|'delivered'|'needs_review'|'disabled';expired?:boolean;followingUntil?:number;automatic?:boolean}
 export interface PcApprovalSelection {durationMs:number|null;roots:string[];permissions:PcCorePermission[];allowedApps:string[]}
 export interface PcControlStatus {
   enabled:boolean;available:boolean;profileId?:'pc2-normal'|'pc2-dev';expiresAt?:number|null;fullAccess?:boolean;
-  pcCodexTasks?:boolean;pcCodexTasksConfirm?:boolean;pcCodexTasksAutoResume?:boolean;allowAllSupported?:boolean;
+  pcCodexTasks?:boolean;pcCodexTasksConfirm?:boolean;pcCodexTasksAutoResume?:boolean;pcCodexTasksAntigravity?:boolean;
+  antigravityInstalled?:boolean;antigravityQuota?:AntigravityQuota|null;allowAllSupported?:boolean;
   coordinationReady?:boolean;lastAutoStop?:{at:number;reason:string;code:string};
   devMode?:'not-installed'|'retired'|'running'|'compatible'|'unverified';devRetired?:boolean;
   roots:string[];permissions:PcCorePermission[];allowedApps:string[];permanentApprovalSaved?:boolean;persistentRevocationPending?:boolean;

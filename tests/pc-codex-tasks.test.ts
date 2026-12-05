@@ -3,7 +3,7 @@ import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,existsSync} from
 import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
-import {buildAntigravityTaskCommand,buildCodexTaskCommand,codexTaskTabBudget,codexTaskWaitsOnItself,createCodexTaskManager,filterCodexTaskCatalog,resolveAntigravityTaskExecutable} from '../src/pc-control/codex-tasks';
+import {ANTIGRAVITY_ACTIVITY_MAX_CHARS,buildAntigravityTaskCommand,buildCodexTaskCommand,codexTaskTabBudget,codexTaskWaitsOnItself,createAntigravityStreamParser,createCodexTaskManager,filterCodexTaskCatalog,resolveAntigravityTaskExecutable,sanitizeAntigravityActivity} from '../src/pc-control/codex-tasks';
 import {PcAuthorizer} from '../src/pc-control/authorization';
 import {PC_FULL_PERMISSIONS} from '../src/pc-control/types';
 import type {PcCommandSpec} from '../src/pc-control/jobs';
@@ -614,7 +614,7 @@ test('antigravity command builder maps effort to Gemini 4 Neon models and suppor
     '-p','Görev talimatını şu dosyadan oku ve eksiksiz uygula: '+join(directory,'gorev.md'),
     '--model','gemini-4-neon-high',
     '--dangerously-skip-permissions',
-    '--output-format','json',
+    '--output-format','stream-json',
     '--print-timeout','0',
     '--add-dir',directory,
   ]);
@@ -627,14 +627,22 @@ test('antigravity command builder maps effort to Gemini 4 Neon models and suppor
     '-p','Görev devam talimatını şu dosyadan oku ve eksiksiz uygula: '+join(directory,'devam.md'),
     '--model','gemini-4-neon-high',
     '--dangerously-skip-permissions',
-    '--output-format','json',
+    '--output-format','stream-json',
     '--print-timeout','0',
     '--add-dir',directory,
     '--conversation',sessionId,
   ]);
 });
 
-test('antigravity task parses JSON output into UTF-8 son.md and sessionId, completes on TAMAM, and ignores ChatGPT health/catalog',async()=>{
+function agyStreamLines(response:string,status='SUCCESS'){
+  return [
+    JSON.stringify({event:'init',conversation_id:sessionId,init:{model:'gemini-4-neon-medium',cwd:'C:\\work'}}),
+    JSON.stringify({event:'step_update',step_update:{conversation_id:sessionId,step_index:1,state:'ACTIVE',step_type:'tool',tool_name:'read_file',tool_info:{name:'read_file',parameters:{Path:'README.md'}}}}),
+    JSON.stringify({event:'result',result:{conversation_id:sessionId,status,response,duration_seconds:1.2,num_turns:1,usage:{input_tokens:10,output_tokens:5,total_tokens:15}}}),
+  ].join('\n')+'\n';
+}
+
+test('antigravity task parses stream-json into UTF-8 son.md, sessionId, activity and clean log.txt, and ignores ChatGPT health/catalog',async()=>{
   let catalogCalls=0,tabCalls=0;
   const f=fixture({
     catalog:()=>{catalogCalls++;throw new Error('catalog must not be called for antigravity');},
@@ -651,11 +659,12 @@ test('antigravity task parses JSON output into UTF-8 son.md and sessionId, compl
     expect(f.launches).toHaveLength(1);
     expect(f.spec.command).toBe('agy.exe');
     expect(f.spec.args).toContain('gemini-4-neon-medium');
+    expect(f.spec.args).toContain('stream-json');
     expect(f.spec.args).toContain('--add-dir');
     expect(f.spec.args).toContain(taskDir);
     expect(f.manager.list()[0]).toMatchObject({taskId:started.taskId,worker:'antigravity',state:'running'});
     const response='İşlem tamamlandı: şğıöüçŞĞİÖÜÇ\nFENO_DURUM: TAMAM';
-    f.write(JSON.stringify({conversation_id:sessionId,status:'completed',response,duration_seconds:1.2,num_turns:1}));
+    f.write(agyStreamLines(response));
     f.complete(0);
     const waited=await f.manager.wait(started.taskId,1);
     expect(waited).toMatchObject({worker:'antigravity',state:'completed',attempts:0,activeTabs:null,finalMessage:response});
@@ -663,6 +672,14 @@ test('antigravity task parses JSON output into UTF-8 son.md and sessionId, compl
     const saved=JSON.parse(readFileSync(join(taskDir,'state.json'),'utf8'));
     expect(saved.worker).toBe('antigravity');
     expect(saved.sessionId).toBe(sessionId);
+    expect(saved.activity).toBe('Tamamlandı (1 sn)');
+    expect(typeof saved.activityAt).toBe('number');
+    const logText=readFileSync(join(taskDir,'log.txt'),'utf8');
+    expect(logText).toContain('Başlatıldı (gemini-4-neon-medium)');
+    expect(logText).toContain('Dosya okunuyor: README.md');
+    expect(logText).toContain('Tamamlandı (1 sn)');
+    expect(logText).not.toContain('"event":');
+    expect(logText).not.toContain('"step_update"');
     expect(tabCalls).toBe(0);
   }finally{await f.cleanup();}
 });
@@ -673,7 +690,7 @@ test('antigravity EKSIK triggers a single completion resume with --conversation 
     f.setHealth(false);
     const started=await f.manager.start({...f.input,worker:'antigravity'});
     const taskDir=join(f.directory,'codex-tasks',started.taskId);
-    f.write(JSON.stringify({conversation_id:sessionId,status:'completed',response:'İlk tur eksik.\nFENO_DURUM: EKSIK - test eksik'}));
+    f.write(agyStreamLines('İlk tur eksik.\nFENO_DURUM: EKSIK - test eksik'));
     f.complete(0);
     await until(()=>f.launches.length===2);
     const second=f.launches[1]!.spec;
@@ -682,7 +699,7 @@ test('antigravity EKSIK triggers a single completion resume with --conversation 
     expect(second.args[1]).toContain(join(taskDir,'devam.md'));
     expect(readFileSync(join(taskDir,'devam.md'),'utf8')).toContain('eksikleri tamamla');
     expect(readFileSync(join(taskDir,'son-onceki.md'),'utf8')).toContain('İlk tur eksik.');
-    f.write(JSON.stringify({conversation_id:sessionId,status:'completed',response:'Eksikler tamamlandı.\nFENO_DURUM: TAMAM'}));
+    f.write(agyStreamLines('Eksikler tamamlandı.\nFENO_DURUM: TAMAM'));
     f.complete(0);
     expect(await f.manager.wait(started.taskId,1)).toMatchObject({worker:'antigravity',state:'completed',attempts:1,finalMessage:'Eksikler tamamlandı.\nFENO_DURUM: TAMAM'});
   }finally{await f.cleanup();}
@@ -747,7 +764,7 @@ test('antigravity restart-resume continues with --conversation even when ChatGPT
       expect(launches[0]!.spec.args).toContain('--conversation');
       expect(launches[0]!.spec.args).toContain(sessionId);
       expect(launches[0]!.spec.args).toContain('gemini-4-neon-low');
-      out(Buffer.from(JSON.stringify({conversation_id:sessionId,status:'completed',response:'Devam bitti\nFENO_DURUM: TAMAM'})));
+      out(Buffer.from(agyStreamLines('Devam bitti\nFENO_DURUM: TAMAM')));
       complete({exitCode:0});
       expect(await manager.wait(id,1)).toMatchObject({worker:'antigravity',state:'completed'});
     }finally{await manager.interrupt();}
@@ -783,10 +800,10 @@ test('codex and antigravity share concurrency limit and per-project exclusivity'
   }finally{await f.cleanup();}
 });
 
-test('MCP pc_codex_task_start accepts worker antigravity and documents it',async()=>{
+test('MCP pc_codex_task_start accepts worker antigravity, omits default worker to honor Feno setting, and documents it',async()=>{
   if(process.platform!=='win32')return;
   const auth=new PcAuthorizer({profileId:'pc2-normal'});
-  const f=fixture();
+  const f=fixture({defaultWorker:()=>'antigravity'});
   f.setHealth(false);
   const server=new McpServer({name:'task-fixture',version:'1'});
   registerPcTools(server,{authorizer:auth,host:{codexTasks:f.manager} as unknown as PcHost});
@@ -795,9 +812,75 @@ test('MCP pc_codex_task_start accepts worker antigravity and documents it',async
     await server.connect(st);await client.connect(ct);
     const startTool=(await client.listTools()).tools.find(t=>t.name==='pc_codex_task_start');
     expect(startTool?.description).toContain('worker antigravity runs the task with Google Antigravity CLI (Gemini 4 Neon) instead of Codex');
+    expect(startTool?.description).toContain("Omit worker to use the user's Feno setting (Codex by default).");
     auth.setGrantFromLocalApproval({id:randomUUID(),profileId:'pc2-normal',expiresAt:null,roots:[f.directory],allowedApps:[],permissions:['jobs','codex.tasks']});
-    const started=await client.callTool({name:'pc_codex_task_start',arguments:{...f.input,worker:'antigravity'}});
+    const started=await client.callTool({name:'pc_codex_task_start',arguments:{...f.input}});
     expect(started.structuredContent).toMatchObject({ok:true,data:{state:'running',worker:'antigravity',maxSubagents:0}});
     expect(f.spec.command).toBe('agy.exe');
   }finally{await client.close();await server.close();await f.cleanup();}
+});
+
+test('defaultWorker selects antigravity when worker is omitted, while explicit worker codex overrides it',async()=>{
+  const f=fixture({defaultWorker:()=>'antigravity'});
+  const rootA=join(f.directory,'defA'),rootB=join(f.directory,'defB');
+  mkdirSync(rootA,{recursive:true});mkdirSync(rootB,{recursive:true});
+  try{
+    const implicit=await f.manager.start({projectRoot:rootA,title:'implicit agy',prompt:'do work'});
+    expect(implicit).toMatchObject({worker:'antigravity',maxSubagents:0,state:'running'});
+    expect(f.launches[0]!.spec.command).toBe('agy.exe');
+
+    const explicitCodex=await f.manager.start({projectRoot:rootB,title:'explicit codex',prompt:'do work',worker:'codex'});
+    expect(explicitCodex).toMatchObject({worker:'codex',state:'running'});
+    expect(f.launches[1]!.spec.command).toBe('fixture.exe');
+  }finally{await f.cleanup();}
+});
+
+test('antigravity stream-json parser parses observed NDJSON fixture across arbitrary chunks and emits clean activity lines',()=>{
+  const raw=readFileSync(join(__dirname,'fixtures','antigravity-stream.ndjson'));
+  const activities:string[]=[];
+  const sessions:string[]=[];
+  const parser=createAntigravityStreamParser({
+    projectRoot:'C:\\work\\sample-repo',
+    onActivity:line=>activities.push(line),
+    onSessionId:id=>sessions.push(id),
+  });
+  for(let offset=0;offset<raw.length;offset+=29){
+    parser.write(raw.subarray(offset,offset+29));
+  }
+  parser.end();
+  const res=parser.result();
+  expect(res.hasResultEvent).toBe(true);
+  expect(res.conversationId).toBe('11111111-2222-4333-8444-555555555555');
+  expect(res.status).toBe('SUCCESS');
+  expect(res.response).toBe('README.md özetlendi.\nFENO_DURUM: TAMAM\n');
+  expect(res.numTurns).toBe(1);
+  expect(res.usage).toMatchObject({input_tokens:6589,output_tokens:234,total_tokens:6823});
+  expect(sessions).toEqual(['11111111-2222-4333-8444-555555555555']);
+  expect(activities).toEqual([
+    'Başlatıldı (gemini-4-neon-low)',
+    'Düşünüyor',
+    'Dosya okunuyor: README.md',
+    'Komut: git rev-parse --short HEAD',
+    'Yanıt yazılıyor',
+    'Tamamlandı (8 sn)',
+  ]);
+});
+
+test('antigravity activity sanitizer redacts secrets, enforces 200-char ceiling and formats edit/write tools',()=>{
+  const secret=sanitizeAntigravityActivity('Komut: curl -H "Authorization: Bearer supersecretvalue" --data api_key=abc123456 ' + 'x'.repeat(250));
+  expect(secret.length).toBeLessThanOrEqual(ANTIGRAVITY_ACTIVITY_MAX_CHARS);
+  expect(secret.endsWith('…')).toBe(true);
+  expect(secret).toContain('[REDACTED]');
+  expect(secret).toContain('api_key=[REDACTED]');
+  expect(secret).not.toContain('supersecretvalue');
+  expect(secret).not.toContain('abc123456');
+  expect(sanitizeAntigravityActivity('Komut: echo Bearer tok_secret_999')).toBe('Komut: echo Bearer [REDACTED]');
+
+  const activities:string[]=[];
+  const parser=createAntigravityStreamParser({projectRoot:'D:\\repo',onActivity:line=>activities.push(line)});
+  parser.write(JSON.stringify({event:'step_update',step_update:{step_index:1,state:'ACTIVE',step_type:'tool',tool_name:'edit_file',tool_info:{name:'edit_file',parameters:{Path:'D:\\repo\\src\\a.ts'}}}})+'\n');
+  parser.write(JSON.stringify({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'tool',tool_name:'edit_file',tool_info:{name:'edit_file',parameters:{Path:'D:\\repo\\src\\a.ts'}}}})+'\n');
+  parser.write(JSON.stringify({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_name:'write_file',tool_info:{name:'write_file',parameters:{Path:'D:\\repo\\src\\b.ts'}}}})+'\n');
+  parser.end();
+  expect(activities).toEqual(['Dosya düzenleniyor: src/a.ts','Dosya düzenlendi: src/a.ts','Dosya yazıldı: src/b.ts']);
 });

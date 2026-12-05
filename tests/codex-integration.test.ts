@@ -63,14 +63,14 @@ afterEach(() => {
 
 test('chat Codex task flags default off, reject non-booleans and are ignored in DEV',()=>{
   fixture();const config=defaultConfig('browser-only');
-  expect(config.pcCodexTasks).toBe(false);expect(config.pcCodexTasksConfirm).toBe(false);
-  saveConfig({...config,pcCodexTasks:undefined,pcCodexTasksConfirm:undefined});
-  expect(loadConfig()).toMatchObject({pcCodexTasks:false,pcCodexTasksConfirm:false});
-  saveConfig({...config,pcCodexTasks:true,pcCodexTasksConfirm:true});
-  expect(loadConfig()).toMatchObject({pcCodexTasks:true,pcCodexTasksConfirm:true});
-  saveConfig({...config,purpose:'dev-harness',pcCodexTasks:true,pcCodexTasksConfirm:true});
-  expect(loadConfig()).toMatchObject({pcCodexTasks:false,pcCodexTasksConfirm:false});
-  for(const key of ['pcCodexTasks','pcCodexTasksConfirm']){
+  expect(config.pcCodexTasks).toBe(false);expect(config.pcCodexTasksConfirm).toBe(false);expect(config.pcCodexTasksAntigravity).toBe(false);
+  saveConfig({...config,pcCodexTasks:undefined,pcCodexTasksConfirm:undefined,pcCodexTasksAntigravity:undefined});
+  expect(loadConfig()).toMatchObject({pcCodexTasks:false,pcCodexTasksConfirm:false,pcCodexTasksAntigravity:false});
+  saveConfig({...config,pcCodexTasks:true,pcCodexTasksConfirm:true,pcCodexTasksAntigravity:true});
+  expect(loadConfig()).toMatchObject({pcCodexTasks:true,pcCodexTasksConfirm:true,pcCodexTasksAntigravity:true});
+  saveConfig({...config,purpose:'dev-harness',pcCodexTasks:true,pcCodexTasksConfirm:true,pcCodexTasksAntigravity:true});
+  expect(loadConfig()).toMatchObject({pcCodexTasks:false,pcCodexTasksConfirm:false,pcCodexTasksAntigravity:false});
+  for(const key of ['pcCodexTasks','pcCodexTasksConfirm','pcCodexTasksAntigravity']){
     saveConfig({...config,[key]:'true'} as typeof config);expect(()=>loadConfig()).toThrow('Invalid '+key);
   }
 });

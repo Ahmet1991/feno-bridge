@@ -1,5 +1,6 @@
 import {useEffect,useState} from 'react';
 import type {LauncherApi,PcControlStatus,PcCorePermission} from './types';
+import {formatAntigravityQuota} from './antigravity-quota';
 
 const permissions:PcCorePermission[]=['files.read','files.write','jobs','terminal.exec','screen.read','desktop.input','desktop.advanced','apps.launch','screen.full','adb','runner','browser'];
 const labels:Record<PcCorePermission,string>={
@@ -70,6 +71,11 @@ export function PcSettings({api,platform,initialStatus=null}:{api:LauncherApi|un
       <p>ChatGPT sohbeti bilgisayarda Codex görevi başlatabilir; ChatGPT kotanızı ve en çok 5 Feno sekmesini kullanır.</p>
       <label className="pc-settings-option"><input className="pc-settings-checkbox" type="checkbox" role="switch" checked={status.pcCodexTasksConfirm===true} disabled={busy||!status.available||!taskEnabled}
         onChange={event=>{const enabled=event.target.checked;void action(async()=>{setStatus(await api!.pcCodexTaskFlag('pcCodexTasksConfirm',enabled));});}}/> Her görevde sor</label>
+      <label className="pc-settings-option"><input className="pc-settings-checkbox" type="checkbox" role="switch" checked={status.pcCodexTasksAntigravity===true} disabled={busy||!status.available||!taskEnabled}
+        onChange={event=>{const enabled=event.target.checked;void action(async()=>{setStatus(await api!.pcCodexTaskFlag('pcCodexTasksAntigravity',enabled));});}}/> Görevleri Antigravity (Gemini) ile çalıştır</label>
+      <p>ChatGPT limiti dolduğunda işe yarar. Açıkken sohbetten başlatılan görevler Codex yerine Antigravity CLI ile, Gemini 4 Neon modelinde çalışır; alt ajan kullanılmaz.</p>
+      {status.antigravityInstalled===false?<p role="alert" className="pc-quota-line is-warning">Antigravity CLI bulunamadı</p>:null}
+      {(()=>{const quota=formatAntigravityQuota(status.antigravityQuota);return quota?<p role="status" className={quota.warning?'pc-quota-line is-warning':'pc-quota-line'}>{quota.text}</p>:null;})()}
       <label className="pc-settings-option"><input className="pc-settings-checkbox" type="checkbox" role="switch" checked={status.pcCodexTasksAutoResume!==false} disabled={busy||!status.available||!taskEnabled}
         onChange={event=>{const enabled=event.target.checked;void action(async()=>{setStatus(await api!.pcCodexTaskFlag('pcCodexTasksAutoResume',enabled));});}}/> Görev bitince sonucu başlatan sohbete otomatik bildir</label>
     </div>:null}
