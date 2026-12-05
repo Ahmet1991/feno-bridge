@@ -8,7 +8,7 @@
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "bun run scripts/dev.cjs",
-    "audit": "bun audit --ignore=GHSA-hp3w-g68c-fv3c --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-c859-jr93-m5j4",
+    "audit": "bun audit --ignore=GHSA-hp3w-g68c-fv3c --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-c859-jr93-m5j4 --ignore=GHSA-c6wh-w8c3-cv3g",
     "typecheck": "tsc --noEmit",
     "build:renderer": "vite build",
     "build": "bun run typecheck && bun run build:renderer",

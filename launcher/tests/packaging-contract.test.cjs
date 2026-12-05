@@ -24,9 +24,11 @@ test("the full verification gate audits launcher dependencies", () => {
   // (^3/^5/^9/^10) accept. It is reached only through electron-builder > @electron/asar at build time.
   // GHSA-c859-jr93-m5j4 (01.12): minimatch.escape(), fixed only after 11.0.7; the same build-time consumers
   // accept no 11.x, and the launcher never escapes user input with it.
+  // GHSA-c6wh-w8c3-cv3g (05.12): glob <= 14.0.5 with braces in root/cwd; @electron/asar pins glob ^7, whose
+  // callback API the fixed majors dropped. It runs only at build time on the build machine's own paths.
   // node-tar (02.12, 17 advisories) is overridden to 8.x, whose extract/create API app-builder-lib uses unchanged.
   assert.equal(manifest.overrides.tar, "8.0.5");
-  assert.equal(manifest.scripts.audit, "bun audit --ignore=GHSA-hp3w-g68c-fv3c --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-c859-jr93-m5j4");
+  assert.equal(manifest.scripts.audit, "bun audit --ignore=GHSA-hp3w-g68c-fv3c --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-c859-jr93-m5j4 --ignore=GHSA-c6wh-w8c3-cv3g");
   assert.equal(repositoryManifest.scripts["launcher:audit"], "bun run --cwd launcher audit");
   assert.match(verify, /await run\(\["run", "launcher:audit"\]\);/);
 });
