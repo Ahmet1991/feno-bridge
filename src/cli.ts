@@ -32,6 +32,7 @@ import { installRuntimeKeyBytes, managedRuntimeKeyPath, stopTunnel, tunnelStatus
 import { getTunnelServiceStatus, restartTunnelService, startTunnelService, stopTunnelService, uninstallTunnelService } from "./tunnel-service";
 import { VERSION } from "./version";
 import { runDevCommand } from "./dev-chat/cli";
+import { runPcTaskCommand } from "./pc-control/local-task-command";
 
 const HELP = `codex-chatgpt-web ${VERSION}
 
@@ -53,6 +54,7 @@ Usage:
   codex-chatgpt-web dev list
   codex-chatgpt-web serve
   codex-chatgpt-web mcp [--broker-socket PATH]
+  codex-chatgpt-web pc-task <start|list> [options]
   codex-chatgpt-web service <status|install|start|restart|stop|cancel-turns>
   codex-chatgpt-web tunnel <status|start|restart|stop|key-import>
   codex-chatgpt-web open <tunnels|runtime-keys|connectors>
@@ -634,6 +636,10 @@ async function main(): Promise<void> {
     await new Promise<void>(() => {});
   } else if (command === "dev") await runDevCommand(args);
   else if (command === "mcp") await runChatGptMcpMain(args);
+  else if (command === "pc-task") {
+    const { createLocalCodexTaskManager } = await import("./pc-control/codex-task-runtime");
+    process.exitCode = await runPcTaskCommand(args, createLocalCodexTaskManager);
+  }
   else if (command === "service") await serviceCommand(args);
   else if (command === "hook") {
     const action = args.shift();
