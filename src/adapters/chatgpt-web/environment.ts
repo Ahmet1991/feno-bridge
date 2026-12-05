@@ -197,6 +197,33 @@ export function hasRawChatGptEnvironmentContextDeclaringCwd(parsed: CodexParsedR
   });
 }
 
+/**
+ * Every cwd-declaring environment envelope in the raw input, parsed on its own. Undefined when one
+ * of them cannot be parsed, so a caller can only use this to confirm authority, never to widen it.
+ */
+export function rawChatGptEnvironmentClaims(parsed: CodexParsedRequest): ChatGptTurnEnvironment[] | undefined {
+  const body = record(parsed._rawBody);
+  const input = Array.isArray(body?.input) ? body.input : [];
+  const claims: ChatGptTurnEnvironment[] = [];
+  for (const value of input) {
+    const item = record(value);
+    if (item?.type !== "message") continue;
+    const text = rawMessageText(item);
+    if (!ENVELOPE_PATTERN.test(text) || !declaresCwd(text)) continue;
+    const envelopes = [...text.matchAll(/<environment_context>[\s\S]*?<\/environment_context>/g)].map(match => match[0]);
+    if (envelopes.length === 0) return undefined;
+    for (const envelope of envelopes) {
+      if (!declaresCwd(envelope)) continue;
+      try {
+        claims.push(parseChatGptEnvironmentText(parsed, envelope));
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return claims;
+}
+
 /** Workspace roots declared by the current envelopes, so a diff can be checked against cached authority. */
 export function currentChatGptEnvironmentWorkspaceRoots(parsed: CodexParsedRequest): string[] {
   const roots: string[] = [];

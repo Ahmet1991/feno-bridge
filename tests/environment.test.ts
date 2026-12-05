@@ -704,6 +704,32 @@ describe("trusted Codex task environment continuity", () => {
     expect(() => store.resolve(invalidUpdate)).toThrow("missing cwd");
   });
 
+  test("keeps proven authority through Codex inline auto-compaction, but only for the same claim", () => {
+    // 05.12: Codex 0.167 compacts a nearly full context by appending its summarization prompt as an
+    // untagged user message. The thread's original envelope stays in history and is no longer current.
+    const inlineCompaction = (envXml?: string): CodexParsedRequest => {
+      const request = currentWire(envXml ? { environmentXml: envXml } : {});
+      const body = request._rawBody as { input: unknown[] };
+      body.input.push(
+        { type: "function_call", name: "exec_command", call_id: "call_1", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_1", output: "ok" },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary." }] },
+      );
+      return request;
+    };
+    const store = new ChatGptThreadEnvironmentStore();
+    const proven = store.resolve(currentWire());
+    expect(store.resolve(inlineCompaction())).toMatchObject({ cwd: proven.cwd, sandboxPolicy: proven.sandboxPolicy });
+
+    // A historical envelope that claims another cwd is not confirmation of this thread's authority.
+    const other = resolve(root, "..");
+    const widened = environmentXml.replaceAll(`<cwd>${root}</cwd>`, `<cwd>${other}</cwd>`)
+      .replaceAll(`<root>${root}</root>`, `<root>${other}</root>`);
+    expect(() => store.resolve(inlineCompaction(widened))).toThrow("missing cwd");
+    // Without proven authority for the thread, history alone grants nothing.
+    expect(() => new ChatGptThreadEnvironmentStore().resolve(inlineCompaction())).toThrow("missing cwd");
+  });
+
   test("inherits authority only through canonical Codex thread-spawn lineage", () => {
     const store = new ChatGptThreadEnvironmentStore();
     const parent = currentWire();
