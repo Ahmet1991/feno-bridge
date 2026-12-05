@@ -13,9 +13,11 @@ import { NATIVE2_TASK_HEADING } from '../responses/native2-agent-wait';
 export const CODEX_TASK_STATES=['queued','running','completed','failed','cancelled','timed_out','interrupted'] as const;
 export type CodexTaskState=typeof CODEX_TASK_STATES[number];
 export type CodexTaskEffort='high'|'medium'|'light';
+export const CODEX_TASK_WORKERS=['codex','antigravity'] as const;
+export type CodexTaskWorker=typeof CODEX_TASK_WORKERS[number];
 /** Shared on-disk contract for the MCP host and the launcher. Timestamps are epoch milliseconds. */
 export interface CodexTaskRecord {
-  taskId:string;title:string;state:CodexTaskState;pid:number|null;
+  taskId:string;title:string;worker?:CodexTaskWorker;state:CodexTaskState;pid:number|null;
   startedAt:number;updatedAt:number;endedAt:number|null;subagentsStarted:number;
   pidStartedAt?:string;logFirstCursor?:number;effort?:CodexTaskEffort;maxSubagents?:number;error?:string;sessionId?:string;attempts?:number;restartResumes?:number;sourceSession?:string;resultSeenAt?:number;timeoutMinutes?:number;
   /** Absent on records written before concurrent tasks; such a record conflicts with every project. */
@@ -24,7 +26,7 @@ export interface CodexTaskRecord {
   requiredSubagents?:number;
 }
 export interface CodexTaskInput {
-  projectRoot:string;title:string;prompt:string;effort?:CodexTaskEffort;maxSubagents?:number;timeoutMinutes?:number;sourceSession?:string;
+  projectRoot:string;title:string;prompt:string;worker?:CodexTaskWorker;effort?:CodexTaskEffort;maxSubagents?:number;timeoutMinutes?:number;sourceSession?:string;
 }
 export interface CodexExecutable {command:string;prefixArgs?:string[]}
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -113,6 +115,35 @@ export function buildCodexTaskCommand(executable:CodexExecutable,options:{
   return {command:executable.command,args,usesEmulator:false,stdinFile:join(directory,sessionId?'devam.md':'gorev.md')};
 }
 
+const ANTIGRAVITY_MODELS:Record<CodexTaskEffort,string>={
+  high:'gemini-4-neon-high',
+  medium:'gemini-4-neon-medium',
+  light:'gemini-4-neon-low',
+};
+const ANTIGRAVITY_STDOUT_BYTES=4*1024*1024,ANTIGRAVITY_STDERR_BYTES=256*1024;
+const ANTIGRAVITY_AUTH_ERROR=/\b(?:sign\s*in|authentication|not\s+authenticated|unauthenticated)\b/i;
+
+export function buildAntigravityTaskCommand(executable:CodexExecutable,options:{
+  directory:string;effort:CodexTaskEffort;sessionId?:string;
+}):PcCommandSpec{
+  const {directory,effort,sessionId}=options;
+  const promptFile=join(directory,sessionId?'devam.md':'gorev.md');
+  const prompt=sessionId
+    ? `Görev devam talimatını şu dosyadan oku ve eksiksiz uygula: ${promptFile}`
+    : `Görev talimatını şu dosyadan oku ve eksiksiz uygula: ${promptFile}`;
+  const args=[
+    ...(executable.prefixArgs??[]),
+    '-p',prompt,
+    '--model',ANTIGRAVITY_MODELS[effort],
+    '--dangerously-skip-permissions',
+    '--output-format','json',
+    '--print-timeout','0',
+    '--add-dir',directory,
+    ...(sessionId?['--conversation',sessionId]:[]),
+  ];
+  return {command:executable.command,args,usesEmulator:false};
+}
+
 function lastResultLine(fd:number){
   const buffer=Buffer.alloc(4096);
   let end=fstatSync(fd).size,lineEnd=end,blank=true;
@@ -164,6 +195,21 @@ export function resolveCodexTaskExecutable():CodexExecutable|undefined{
   }
   return undefined;
 }
+/** Discover the installed Antigravity CLI on PATH or under %LOCALAPPDATA%\agy\bin\agy.exe. */
+export function resolveAntigravityTaskExecutable(
+  which:(name:string)=>string|null|undefined=name=>Bun.which(name),
+  env:NodeJS.ProcessEnv=process.env,
+  exists:(path:string)=>boolean=existsSync,
+):CodexExecutable|undefined{
+  const direct=which('agy.exe');
+  if(direct)return {command:direct};
+  const localAppData=env.LOCALAPPDATA;
+  if(localAppData){
+    const fallback=join(localAppData,'agy','bin','agy.exe');
+    if(exists(fallback))return {command:fallback};
+  }
+  return undefined;
+}
 /** Same offline bundled catalog source used by scripts/smoke-codex-catalog.ts. */
 export function readBundledCodexTaskCatalog(executable:CodexExecutable):unknown{
   const result=spawnSync(executable.command,[...(executable.prefixArgs??[]),'debug','models','--bundled'],
@@ -187,7 +233,9 @@ type TaskOptions={
   resumeAfterRestart?:boolean;restartHealthWaitMs?:number;restartHealthPollMs?:number;
   directory:string;files:PrivateFiles;acquireLock:(path:string)=>{close():void};
   health:()=>Promise<boolean>;activeTabs:()=>Promise<number|null>;
-  executable:()=>CodexExecutable|undefined;catalog:(executable:CodexExecutable)=>unknown|Promise<unknown>;
+  executable:()=>CodexExecutable|undefined;
+  antigravityExecutable?:()=>CodexExecutable|undefined;
+  catalog:(executable:CodexExecutable)=>unknown|Promise<unknown>;
   port:()=>number;isGitRepo?:(root:string)=>boolean;
   spawn?:typeof spawnContainedWindowsProcess;clock?:()=>number;minuteMs?:number;heartbeatMs?:number;
   recoveryPollMs?:number;recoveryTimeoutMs?:number;taskWaitPollMs?:number;stateWriteGraceMs?:number;exitProbeMs?:number;
@@ -205,18 +253,21 @@ export function readCodexTaskRecord(files:Pick<PrivateFiles,'readPrivateFile'>,f
 }
 function publicRecord(r:CodexTaskRecord){
   const {taskId,title,state,pid,startedAt,updatedAt,endedAt,subagentsStarted}=r;
-  return {taskId,title,state,pid,startedAt,updatedAt,endedAt,subagentsStarted,attempts:r.attempts??0};
+  return {taskId,title,worker:r.worker??'codex',state,pid,startedAt,updatedAt,endedAt,subagentsStarted,attempts:r.attempts??0};
 }
 function validateInput(input:CodexTaskInput){
   if(typeof input.title!=='string'||!input.title.trim()||input.title.length>80||input.title.includes('\0'))throw invalidPcArgument('title','length');
   if(typeof input.prompt!=='string'||!input.prompt.trim()||Buffer.byteLength(input.prompt)>65536||input.prompt.includes('\0'))throw invalidPcArgument('prompt','length');
-  const effort=input.effort??'high',maxSubagents=input.maxSubagents??3,timeoutMinutes=input.timeoutMinutes??60;
+  const worker:CodexTaskWorker=input.worker??'codex';
+  if(!['codex','antigravity'].includes(worker))throw invalidPcArgument('worker','invalid_value');
+  const effort=input.effort??'high',rawMaxSubagents=input.maxSubagents??3,timeoutMinutes=input.timeoutMinutes??60;
   if(!['high','medium','light'].includes(effort))throw invalidPcArgument('effort','invalid_value');
-  if(!Number.isInteger(maxSubagents)||maxSubagents<0||maxSubagents>4)throw invalidPcArgument('maxSubagents','range');
+  if(!Number.isInteger(rawMaxSubagents)||rawMaxSubagents<0||rawMaxSubagents>4)throw invalidPcArgument('maxSubagents','range');
   if(!Number.isInteger(timeoutMinutes)||timeoutMinutes<1||timeoutMinutes>240)throw invalidPcArgument('timeoutMinutes','range');
+  const maxSubagents=worker==='antigravity'?0:rawMaxSubagents;
   const requiredSubagents=codexTaskRequiredSubagents(input.prompt);
   if(requiredSubagents>maxSubagents)throw invalidPcArgument('prompt','required_subagents_exceeds_max');
-  return {effort,maxSubagents,timeoutMinutes,requiredSubagents};
+  return {worker,effort,maxSubagents,timeoutMinutes,requiredSubagents};
 }
 export function createCodexTaskManager(options:TaskOptions){
   const {files}=options,clock=options.clock??Date.now,folder=codexTaskDirectory(options.directory);
@@ -278,25 +329,40 @@ export function createCodexTaskManager(options:TaskOptions){
       }
     }
   }
-  /** Continues tasks a restart stopped, in their own Codex session; any it cannot resume end as interrupted. */
+  /** Continues tasks a restart stopped, in their own session; any it cannot resume end as interrupted. */
   async function resumeAfterRestart(){
     const ids=[...restartPending];restartPending.clear();
     if(!ids.length)return;
-    const until=performance.now()+(options.restartHealthWaitMs??RESTART_HEALTH_WAIT_MS);
-    while(!await Promise.resolve().then(options.health).catch(()=>false)&&performance.now()<until)await new Promise(r=>setTimeout(r,options.restartHealthPollMs??2000));
+    const antigravityIds:string[]=[],codexIds:string[]=[];
     for(const id of ids){
+      try{
+        const r=read(id);
+        if((r.worker??'codex')==='antigravity')antigravityIds.push(id);
+        else codexIds.push(id);
+      }catch{codexIds.push(id);}
+    }
+    const resumeOne=async(id:string)=>{
       let held:{close():void}|undefined;
       try{
         const r=read(id);
-        if(!running(r)||!restartResumable(r)||active.has(id))continue;
-        held=tryLock(runLockPath(id));if(!held)continue;
+        if(!running(r)||!restartResumable(r)||active.has(id))return;
+        held=tryLock(runLockPath(id));if(!held)return;
+        const worker:CodexTaskWorker=r.worker??'codex';
         const interrupt=()=>{const now=clock();save({...read(id),state:'interrupted',updatedAt:now,endedAt:now,error:'pc_codex_interrupted'});};
-        const executable=options.executable();
-        if(!executable||!await Promise.resolve().then(options.health).catch(()=>false)){interrupt();continue;}
-        const effort=r.effort??'high',maxSubagents=r.maxSubagents??3;
-        const catalog=filterCodexTaskCatalog(await options.catalog(executable));
-        if(!catalog.models.some(row=>row.slug==='chatgpt-web/'+effort)){interrupt();continue;}
+        const effort=r.effort??'high',maxSubagents=worker==='antigravity'?0:(r.maxSubagents??3);
+        let executable:CodexExecutable|undefined;
+        let codexOptions:Parameters<typeof buildCodexTaskCommand>[1]|undefined;
         const directory=join(folder,id),resultPath=taskPath(id,'son.md');
+        if(worker==='antigravity'){
+          executable=(options.antigravityExecutable??resolveAntigravityTaskExecutable)();
+          if(!executable){interrupt();return;}
+        }else{
+          executable=options.executable();
+          if(!executable||!await Promise.resolve().then(options.health).catch(()=>false)){interrupt();return;}
+          const catalog=filterCodexTaskCatalog(await options.catalog(executable));
+          if(!catalog.models.some(row=>row.slug==='chatgpt-web/'+effort)){interrupt();return;}
+          codexOptions={projectRoot:r.projectRoot!,directory,port:options.port(),effort,maxSubagents,isGitRepo:(options.isGitRepo??isCodexTaskGitRepo)(r.projectRoot!)};
+        }
         files.writePrivateAtomic(taskPath(id,'devam.md'),Buffer.from(RESTART_RESUME+'\n'+statusInstruction(id)+'\n'));
         if(withResult(resultPath,lastResultLine)!=null){
           const previousPath=taskPath(id,'son-onceki.md');
@@ -304,17 +370,21 @@ export function createCodexTaskManager(options:TaskOptions){
           renameSync(resultPath,previousPath);
         }
         files.writePrivateAtomic(resultPath,Buffer.from(''));
-        const commandOptions={projectRoot:r.projectRoot!,directory,port:options.port(),effort,maxSubagents,isGitRepo:(options.isGitRepo??isCodexTaskGitRepo)(r.projectRoot!)};
         // The rest of the original time limit, but never less than ten minutes.
         const limit=(r.timeoutMinutes??60)*(options.minuteMs??60000),left=Math.max(10*(options.minuteMs??60000),r.startedAt+limit-clock());
-        const record:CodexTaskRecord={...r,state:'queued',pid:null,updatedAt:clock(),endedAt:null,restartResumes:(r.restartResumes??0)+1};
+        const record:CodexTaskRecord={...r,worker,state:'queued',pid:null,updatedAt:clock(),endedAt:null,restartResumes:(r.restartResumes??0)+1};
         delete record.error;delete record.pidStartedAt;save(record);
         const runHeld=held;held=undefined;
-        void supervise({taskId:id,record,held:runHeld,timeoutMs:left,executable,commandOptions,projectRoot:r.projectRoot!,canResume:()=>true,resumeSession:r.sessionId}).catch(()=>{});
+        void supervise({taskId:id,record,held:runHeld,timeoutMs:left,worker,executable,directory,effort,codexOptions,projectRoot:r.projectRoot!,canResume:()=>true,resumeSession:r.sessionId}).catch(()=>{});
       }catch{
         try{const now=clock();const r=read(id);if(running(r))save({...r,state:'interrupted',updatedAt:now,endedAt:now,error:'pc_codex_interrupted'});}catch{/* Retried by recover(). */}
       }finally{held?.close();}
-    }
+    };
+    for(const id of antigravityIds)await resumeOne(id);
+    if(!codexIds.length)return;
+    const until=performance.now()+(options.restartHealthWaitMs??RESTART_HEALTH_WAIT_MS);
+    while(!await Promise.resolve().then(options.health).catch(()=>false)&&performance.now()<until)await new Promise(r=>setTimeout(r,options.restartHealthPollMs??2000));
+    for(const id of codexIds)await resumeOne(id);
   }
   /** Concurrent starts wait briefly for the start decision instead of failing at once. */
   async function startLock(){
@@ -413,15 +483,17 @@ export function createCodexTaskManager(options:TaskOptions){
       a.resolveDone();
     }
   }
-  type SuperviseContext={taskId:string;record:CodexTaskRecord;held:{close():void};timeoutMs:number;executable:CodexExecutable;
-    commandOptions:Parameters<typeof buildCodexTaskCommand>[1];projectRoot:string;canResume:()=>boolean;resumeSession?:string};
+  type SuperviseContext={taskId:string;record:CodexTaskRecord;held:{close():void};timeoutMs:number;worker:CodexTaskWorker;executable:CodexExecutable;
+    directory:string;effort:CodexTaskEffort;codexOptions?:Parameters<typeof buildCodexTaskCommand>[1];projectRoot:string;canResume:()=>boolean;resumeSession?:string};
   async function supervise(c:SuperviseContext):Promise<CodexTaskRecord['state']>{
-    const {taskId,record,executable,commandOptions,canResume}=c;let held:{close():void}|undefined=c.held;
-    const write=(name:string,data:string)=>files.writePrivateAtomic(taskPath(taskId,name),Buffer.from(data));
+    const {taskId,record,worker,executable,directory,effort,codexOptions,canResume}=c;let held:{close():void}|undefined=c.held;
+    const write=(name:string,data:string)=>files.writePrivateAtomic(taskPath(taskId,name),Buffer.from(data,'utf8'));
     try{
       let exhausted=false,lastError='',connectionResumes=0,completionResumed=false;
       let networkBackoffTrace=false,networkBackoffs=0,networkStopped=false;
+      let stdoutChunks:Buffer[]=[],stdoutBytes=0,stderrChunks:Buffer[]=[],stderrBytes=0;
       const log=createPcJobLog((line,source)=>{
+        if(worker!=='codex')return;
         if(/\bcollab: SpawnAgent\b/.test(line))a.record.subagentsStarted++;
         if(source!=='stderr')return;
         const session=line.match(/^session id:\s*(\S+)\s*$/i)?.[1];
@@ -449,6 +521,34 @@ export function createCodexTaskManager(options:TaskOptions){
         a.log.end();
         if(checkStop(a)){finish(a,a.stop!);return;}
         const resultPath=taskPath(taskId,'son.md');
+        let jsonOk=true;
+        if(worker==='antigravity'){
+          const rawStdout=Buffer.concat(stdoutChunks).toString('utf8');
+          const rawStderr=Buffer.concat(stderrChunks).toString('utf8');
+          let parsed:Record<string,unknown>|undefined;
+          jsonOk=false;
+          try{
+            const value=JSON.parse(rawStdout.trim());
+            if(value&&typeof value==='object'&&!Array.isArray(value)){
+              parsed=value as Record<string,unknown>;
+              jsonOk=typeof parsed.response==='string';
+            }
+          }catch{/* Unparseable JSON falls into the error path below. */}
+          if(parsed&&typeof parsed.conversation_id==='string'&&UUID.test(parsed.conversation_id)){
+            a.record.sessionId=parsed.conversation_id;
+          }
+          if(parsed&&typeof parsed.response==='string'){
+            write('son.md',parsed.response);
+          }
+          const jsonError=typeof parsed?.error==='string'?parsed.error:'';
+          const jsonFailed=!jsonOk||(typeof parsed?.status==='string'&&['error','failed'].includes(parsed.status.toLowerCase()));
+          if((exitCode!==0||jsonFailed)&&ANTIGRAVITY_AUTH_ERROR.test([rawStderr,rawStdout,jsonError].join('\n'))){
+            finish(a,'failed','pc_antigravity_not_signed_in');return;
+          }
+          if(exitCode===0&&!jsonOk){
+            finish(a,'failed','pc_codex_task_incomplete');return;
+          }
+        }
         const agentsMet=codexTaskAgentRequirementMet(a.record.requiredSubagents??0,a.record.subagentsStarted);
         if(exitCode===0&&agentsMet&&withResult(resultPath,lastResultLine)===COMPLETE_STATUS){
           finish(a,'completed');return;
@@ -459,10 +559,11 @@ export function createCodexTaskManager(options:TaskOptions){
         // Waiting on this task's own id is not a wait: give it the single completion retry instead.
         const selfWait=waitLine&&codexTaskWaitsOnItself(status!,taskId);
         const resumeWaiting=waitLine&&!selfWait;
-        const connectionLost=networkStopped||(exitCode!==0&&exhausted&&isConnectionExit(lastError));
-        const error=connectionLost?'pc_codex_connection_lost':selfWait?'pc_codex_self_wait':exitCode===0?(!agentsMet?'pc_codex_required_agents_missing':'pc_codex_task_incomplete'):'Codex exit code '+exitCode;
+        const connectionLost=worker==='codex'&&(networkStopped||(exitCode!==0&&exhausted&&isConnectionExit(lastError)));
+        const exitError=(worker==='antigravity'?'Antigravity':'Codex')+' exit code '+exitCode;
+        const error=connectionLost?'pc_codex_connection_lost':selfWait?'pc_codex_self_wait':exitCode===0?(!agentsMet?'pc_codex_required_agents_missing':'pc_codex_task_incomplete'):exitError;
         const resumeConnection=connectionLost&&connectionResumes<MAX_CONNECTION_RESUMES;
-        const resumeCompletion=exitCode===0&&!connectionLost&&!resumeWaiting&&!completionResumed;
+        const resumeCompletion=exitCode===0&&jsonOk&&!connectionLost&&!resumeWaiting&&!completionResumed;
         if(!sessionId||(!resumeConnection&&!resumeCompletion&&!resumeWaiting)){finish(a,'failed',error);return;}
 
         // Between attempts the supervisor owns the live task and its cancellation file.
@@ -507,10 +608,27 @@ export function createCodexTaskManager(options:TaskOptions){
       }
 
       function launch(sessionId?:string){
-        const spec=buildCodexTaskCommand(executable,{...commandOptions,sessionId});
+        const spec=worker==='antigravity'
+          ? buildAntigravityTaskCommand(executable,{directory,effort,sessionId})
+          : buildCodexTaskCommand(executable,{...codexOptions!,sessionId});
         exhausted=false;lastError='';networkBackoffTrace=false;networkBackoffs=0;networkStopped=false;
+        stdoutChunks=[];stdoutBytes=0;stderrChunks=[];stderrBytes=0;
+        const onStdout=worker==='antigravity'?(chunk:Buffer)=>{
+          if(stdoutBytes<ANTIGRAVITY_STDOUT_BYTES){
+            const take=chunk.subarray(0,ANTIGRAVITY_STDOUT_BYTES-stdoutBytes);
+            stdoutChunks.push(Buffer.from(take));stdoutBytes+=take.length;
+          }
+          log.stdout.write(chunk);
+        }:log.stdout.write;
+        const onStderr=worker==='antigravity'?(chunk:Buffer)=>{
+          if(stderrBytes<ANTIGRAVITY_STDERR_BYTES){
+            const take=chunk.subarray(0,ANTIGRAVITY_STDERR_BYTES-stderrBytes);
+            stderrChunks.push(Buffer.from(take));stderrBytes+=take.length;
+          }
+          log.stderr.write(chunk);
+        }:log.stderr.write;
         let child:PcContainedProcess;
-        try{child=(options.spawn??spawnContainedWindowsProcess)(spec,c.projectRoot,log.stdout.write,log.stderr.write);}
+        try{child=(options.spawn??spawnContainedWindowsProcess)(spec,c.projectRoot,onStdout,onStderr);}
         catch{finish(a,'failed','pc_codex_start_failed');return;}
         a.child=child;
         if(sessionId)a.record.attempts=(a.record.attempts??0)+1;
@@ -534,7 +652,7 @@ export function createCodexTaskManager(options:TaskOptions){
         let lastFlush=clock(),writeFailedSince:number|undefined;
         a.heartbeat=setInterval(()=>{
           try{
-            if(!checkStop(a)&&!networkStopped&&networkBackoffs>=2&&a.record.sessionId&&a.child){
+            if(worker==='codex'&&!checkStop(a)&&!networkStopped&&networkBackoffs>=2&&a.record.sessionId&&a.child){
               // Codex 0.154 can retry a refused connection indefinitely. Let its first
               // backoff run, then retire the contained process and wait for exit proof.
               networkStopped=true;a.child.terminate();
@@ -560,25 +678,36 @@ export function createCodexTaskManager(options:TaskOptions){
     try{
       // Fail fast before the slow preflight; the decision is repeated under the start lock.
       assertCapacity(input.projectRoot);
-      if(!await options.health())throw new PcOperationError('pc_codex_route_unavailable');
-      const foundExecutable=options.executable();if(!foundExecutable)throw new PcOperationError('pc_codex_not_installed');
-      const executable:CodexExecutable=foundExecutable;
-      const activeTabs=await options.activeTabs().catch(()=>null);
-      if(config.requiredSubagents>0&&activeTabs===null)throw new PcOperationError('pc_codex_route_unavailable',{reason:'required_subagents_tab_capacity_unknown'});
-      const maxSubagents=codexTaskTabBudget(config.maxSubagents,activeTabs);
-      if(config.requiredSubagents>maxSubagents)throw new PcOperationError('pc_codex_tabs_full',{reason:'required_subagents_unavailable:'+config.requiredSubagents+'/'+maxSubagents});
-      const catalog=filterCodexTaskCatalog(await options.catalog(executable));
-      if(!catalog.models.some(row=>row.slug==='chatgpt-web/'+config.effort))throw new PcOperationError('pc_codex_route_unavailable');
+      let executable:CodexExecutable;
+      let activeTabs:number|null=null;
+      let maxSubagents=0;
+      let catalog:{models:JsonObject[]}|undefined;
+      if(config.worker==='antigravity'){
+        const foundExecutable=(options.antigravityExecutable??resolveAntigravityTaskExecutable)();
+        if(!foundExecutable)throw new PcOperationError('pc_antigravity_not_installed');
+        executable=foundExecutable;
+      }else{
+        if(!await options.health())throw new PcOperationError('pc_codex_route_unavailable');
+        const foundExecutable=options.executable();if(!foundExecutable)throw new PcOperationError('pc_codex_not_installed');
+        executable=foundExecutable;
+        activeTabs=await options.activeTabs().catch(()=>null);
+        if(config.requiredSubagents>0&&activeTabs===null)throw new PcOperationError('pc_codex_route_unavailable',{reason:'required_subagents_tab_capacity_unknown'});
+        maxSubagents=codexTaskTabBudget(config.maxSubagents,activeTabs);
+        if(config.requiredSubagents>maxSubagents)throw new PcOperationError('pc_codex_tabs_full',{reason:'required_subagents_unavailable:'+config.requiredSubagents+'/'+maxSubagents});
+        catalog=filterCodexTaskCatalog(await options.catalog(executable));
+        if(!catalog.models.some(row=>row.slug==='chatgpt-web/'+config.effort))throw new PcOperationError('pc_codex_route_unavailable');
+      }
       guard();if(interrupted())throw new PcAccessDeniedError();
       startHeld=await startLock();recover();assertCapacity(input.projectRoot);
       const taskId=randomUUID(),directory=join(folder,taskId),now=clock();
       files.ensurePrivateDirectory(directory);
       held=tryLock(runLockPath(taskId));if(!held)throw new PcOperationError('pc_codex_busy');
-      const write=(name:string,data:string)=>files.writePrivateAtomic(join(directory,name),Buffer.from(data));
+      const write=(name:string,data:string)=>files.writePrivateAtomic(join(directory,name),Buffer.from(data,'utf8'));
       const deliveryGate=maxSubagents>0?'\nAlt ajan kullanılıyorsa gerçek terminal sonuçlarını bekle. Terminal durumunun completed olması tek başına teslimin eksiksiz olduğunu kanıtlamaz. İstenen çıktıları ve bağımsız denetimleri doğrula. Eksik teslimi yalnız izin, kapsam ve süre elveriyorsa aynı ajanla tamamlat; belirsiz yan etkili işlemleri tekrarlama, ajan sınırını aşma. Doğrulanamayan teslimi eksik olarak bildir. Kullanıcı dosya yazımını istemediyse dosya oluşturma.':'';
       write('gorev.md',NATIVE2_TASK_HEADING+'\n'+codexTaskAgentInstruction(maxSubagents,config.requiredSubagents)+deliveryGate+'\n'+statusInstruction(taskId)+'\n\n'+input.prompt);
-      write('models.json',JSON.stringify(catalog));write('log.txt','');write('son.md','');
-      const record:CodexTaskRecord={taskId,title:input.title,state:'queued',pid:null,startedAt:now,updatedAt:now,endedAt:null,subagentsStarted:0,attempts:0,timeoutMinutes:config.timeoutMinutes,effort:config.effort,maxSubagents,
+      if(catalog)write('models.json',JSON.stringify(catalog));
+      write('log.txt','');write('son.md','');
+      const record:CodexTaskRecord={taskId,title:input.title,worker:config.worker,state:'queued',pid:null,startedAt:now,updatedAt:now,endedAt:null,subagentsStarted:0,attempts:0,timeoutMinutes:config.timeoutMinutes,effort:config.effort,maxSubagents,
         ...(config.requiredSubagents>0?{requiredSubagents:config.requiredSubagents}:{}),
         projectRoot:input.projectRoot,...(input.sourceSession?{sourceSession:input.sourceSession}:{})};
       save(record);
@@ -587,7 +716,7 @@ export function createCodexTaskManager(options:TaskOptions){
       try{
         if(options.confirmRequired?.()){
           const timeout=options.approvalTimeoutMs??120000,deadline=performance.now()+timeout;
-          write('approval.request',JSON.stringify({taskId,title:input.title,projectRoot:input.projectRoot,maxSubagents,
+          write('approval.request',JSON.stringify({taskId,title:input.title,worker:config.worker,projectRoot:input.projectRoot,maxSubagents,
             timeoutMinutes:config.timeoutMinutes,promptPreview:Array.from(input.prompt).slice(0,600).join(''),expiresAt:clock()+timeout}));
           let approved=false;
           while(!interrupted()&&performance.now()<deadline){
@@ -602,23 +731,25 @@ export function createCodexTaskManager(options:TaskOptions){
           if(!approved||interrupted()||performance.now()>=deadline)throw new PcOperationError('pc_codex_task_denied');
         }
         guard();if(interrupted())throw new PcAccessDeniedError();
-        if(!await options.health())throw new PcOperationError('pc_codex_route_unavailable');
+        if(config.worker==='codex'&&!await options.health())throw new PcOperationError('pc_codex_route_unavailable');
         guard();if(interrupted())throw new PcAccessDeniedError();
       }catch(error){
         const endedAt=clock();save({...record,state:interrupted()?'interrupted':'failed',updatedAt:endedAt,endedAt,error:error instanceof Error?error.message:'pc_codex_task_denied'});throw error;
       }
-      let commandOptions:Parameters<typeof buildCodexTaskCommand>[1];
-      try{
-        commandOptions={projectRoot:input.projectRoot,directory,port:options.port(),effort:config.effort,maxSubagents,
-          isGitRepo:(options.isGitRepo??isCodexTaskGitRepo)(input.projectRoot)};
-      }catch{
-        const endedAt=clock();save({...record,state:'failed',updatedAt:endedAt,endedAt,error:'pc_codex_start_failed'});
-        return {taskId,state:'failed' as const,maxSubagents,activeTabs};
+      let codexOptions:Parameters<typeof buildCodexTaskCommand>[1]|undefined;
+      if(config.worker==='codex'){
+        try{
+          codexOptions={projectRoot:input.projectRoot,directory,port:options.port(),effort:config.effort,maxSubagents,
+            isGitRepo:(options.isGitRepo??isCodexTaskGitRepo)(input.projectRoot)};
+        }catch{
+          const endedAt=clock();save({...record,state:'failed',updatedAt:endedAt,endedAt,error:'pc_codex_start_failed'});
+          return {taskId,state:'failed' as const,worker:config.worker,maxSubagents,activeTabs};
+        }
       }
       const runHeld=held;
       held=undefined;
-      const state=await supervise({taskId,record,held:runHeld!,timeoutMs:config.timeoutMinutes*(options.minuteMs??60000),executable,commandOptions,projectRoot:input.projectRoot,canResume});
-      return {taskId,state,maxSubagents,activeTabs};
+      const state=await supervise({taskId,record,held:runHeld!,timeoutMs:config.timeoutMinutes*(options.minuteMs??60000),worker:config.worker,executable,directory,effort:config.effort,codexOptions,projectRoot:input.projectRoot,canResume});
+      return {taskId,state,worker:config.worker,maxSubagents,activeTabs};
     }finally{held?.close();startHeld?.close();startsInFlight.delete(startDone);notify();}
   }
   function get(id:string){
@@ -658,23 +789,27 @@ export function createCodexTaskManager(options:TaskOptions){
     }
     const tabDeadline=Math.min(deadline,performance.now()+tabBudget);
     let tabs:number|null=null;
-    for(let attempt=0;attempt<2&&performance.now()<tabDeadline;attempt++){
-      let tabTimer:ReturnType<typeof setTimeout>|undefined;
-      let observed:number|null=null;
-      try{observed=await Promise.race([Promise.resolve().then(()=>options.activeTabs()).catch(()=>null),new Promise<null>(resolve=>{
-        tabTimer=setTimeout(()=>resolve(null),Math.max(0,tabDeadline-performance.now()));
-      })]);}finally{clearTimeout(tabTimer);}
-      const latest=get(id);
-      // If the process exited during observation, its prior count is not a terminal snapshot.
-      tabs=running(record)&&!running(latest)?null:observed;
-      record=latest;
-      if(tabs!==null&&Number.isSafeInteger(tabs)&&tabs>=0)break;
-      tabs=null;
+    if((record.worker??'codex')==='codex'){
+      for(let attempt=0;attempt<2&&performance.now()<tabDeadline;attempt++){
+        let tabTimer:ReturnType<typeof setTimeout>|undefined;
+        let observed:number|null=null;
+        try{observed=await Promise.race([Promise.resolve().then(()=>options.activeTabs()).catch(()=>null),new Promise<null>(resolve=>{
+          tabTimer=setTimeout(()=>resolve(null),Math.max(0,tabDeadline-performance.now()));
+        })]);}finally{clearTimeout(tabTimer);}
+        const latest=get(id);
+        // If the process exited during observation, its prior count is not a terminal snapshot.
+        tabs=running(record)&&!running(latest)?null:observed;
+        record=latest;
+        if(tabs!==null&&Number.isSafeInteger(tabs)&&tabs>=0)break;
+        tabs=null;
+      }
+    }else{
+      record=get(id);
     }
     const terminalError=record.state!=='completed'&&!running(record)?{error:record.error??record.state}:{};
     const result=record.state==='completed'||record.state==='failed'?finalMessage(id,record.state==='failed'):undefined;
     if(!running(record)&&record.resultSeenAt===undefined){record={...record,resultSeenAt:clock()};save(record);}
-    return {state:record.state,elapsedSeconds:Math.max(0,Math.floor(((record.endedAt??clock())-record.startedAt)/1000)),subagentsStarted:record.subagentsStarted,attempts:record.attempts??0,
+    return {worker:record.worker??'codex',state:record.state,elapsedSeconds:Math.max(0,Math.floor(((record.endedAt??clock())-record.startedAt)/1000)),subagentsStarted:record.subagentsStarted,attempts:record.attempts??0,
       activeTabs:tabs,...terminalError,...result};
   }
   async function cancel(id:string){

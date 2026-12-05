@@ -36,7 +36,9 @@ test('task records accept legacy state and validate optional resume metadata',()
   assert.deepEqual(read({...record,sessionId,attempts:2}),{...record,sessionId,attempts:2});
   assert.deepEqual(read({...record,resultSeenAt:3}),{...record,resultSeenAt:3});
   assert.deepEqual(read({...record,timeoutMinutes:240}),{...record,timeoutMinutes:240});
-  for(const invalid of [{timeoutMinutes:0},{timeoutMinutes:241},{timeoutMinutes:'60'},{timeoutMinutes:1.5},{resultSeenAt:-1},{resultSeenAt:'3'},{resultSeenAt:1.5},{sessionId:42},{sessionId:'missing'},{attempts:-1},{attempts:0.5},{attempts:'1'}]){
+  assert.deepEqual(read({...record,worker:'codex'}),{...record,worker:'codex'});
+  assert.deepEqual(read({...record,worker:'antigravity'}),{...record,worker:'antigravity'});
+  for(const invalid of [{worker:'gemini'},{worker:123},{timeoutMinutes:0},{timeoutMinutes:241},{timeoutMinutes:'60'},{timeoutMinutes:1.5},{resultSeenAt:-1},{resultSeenAt:'3'},{resultSeenAt:1.5},{sessionId:42},{sessionId:'missing'},{attempts:-1},{attempts:0.5},{attempts:'1'}]){
     assert.throws(()=>read({...record,...invalid}),/Invalid Codex task record/);
   }
 });

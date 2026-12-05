@@ -34,6 +34,7 @@ function validateRecord(r,id){
     ||(r.sourceSession!==undefined&&(typeof r.sourceSession!=='string'||!/^[a-f0-9]{64}$/.test(r.sourceSession)))
     ||(r.resultSeenAt!==undefined&&(!Number.isSafeInteger(r.resultSeenAt)||r.resultSeenAt<0))
     ||(r.timeoutMinutes!==undefined&&(!Number.isInteger(r.timeoutMinutes)||r.timeoutMinutes<1||r.timeoutMinutes>240))
+    ||(r.worker!==undefined&&r.worker!=='codex'&&r.worker!=='antigravity')
     ||(r.logFirstCursor!==undefined&&(!Number.isSafeInteger(r.logFirstCursor)||r.logFirstCursor<0)))throw Error('Invalid Codex task record');
   return r;
 }
@@ -88,6 +89,7 @@ function pendingApproval(files,directory,id,now){
     if(r.state!=='queued')return [];
     const q=readJson(files,requestPath);
     if(q.taskId!==r.taskId||q.title!==r.title||typeof q.projectRoot!=='string'||q.projectRoot.length>4096
+      ||(q.worker!==undefined&&q.worker!=='codex'&&q.worker!=='antigravity')
       ||typeof q.promptPreview!=='string'||q.promptPreview.length>1200
       ||!Number.isInteger(q.maxSubagents)||q.maxSubagents<0||q.maxSubagents>4
       ||!Number.isInteger(q.timeoutMinutes)||q.timeoutMinutes<1||q.timeoutMinutes>240

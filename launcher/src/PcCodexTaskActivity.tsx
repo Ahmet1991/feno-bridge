@@ -23,7 +23,7 @@ export function PcCodexTaskActivity({api,onError}:{api:LauncherApi|undefined;onE
   return <section aria-label="Çalışan sohbet görevleri">
     <div className="section-heading activity-heading"><span>Çalışan sohbet görevleri</span></div>
     <div className="activity-table">{tasks.map(task=><div className="activity-row pc-task-row" key={task.taskId}>
-      <div><strong>{task.title}</strong><span>{Math.max(0,Math.floor((now-task.startedAt)/1000))} sn · {task.subagentsStarted} alt ajan</span></div>
+      <div><strong>{task.title}</strong><span>{task.worker==='antigravity'?'Antigravity':'Codex'} · {Math.max(0,Math.floor((now-task.startedAt)/1000))} sn · {task.subagentsStarted} alt ajan</span></div>
       <button type="button" disabled={stopping.includes(task.taskId)} onClick={()=>{
         setStopping(previous=>[...previous,task.taskId]);void api!.pcCodexTaskStop(task.taskId).catch(()=>{
           onError('Görev durdurma isteği yazılamadı.');setStopping(previous=>previous.filter(id=>id!==task.taskId));

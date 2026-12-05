@@ -379,7 +379,7 @@ function createPcLauncherService({profile,bunPath,sharedDirectory,clock=Date.now
       writeTaskFlag(fullAccessConfigPath,key,value);await heartbeat();return service.status();
     },
     activeCodexTaskCount:()=>activeTasks().length,
-    listCodexTasks:()=>activeTasks().map(({taskId,title,startedAt,subagentsStarted})=>({taskId,title,startedAt,subagentsStarted})),
+    listCodexTasks:()=>activeTasks().map(({taskId,title,worker,startedAt,subagentsStarted})=>({taskId,title,worker:worker==='antigravity'?'antigravity':'codex',startedAt,subagentsStarted})),
     stopCodexTask(id){if(!started||stopped||policy.profileId!=='pc2-normal')throw deny();requestCancel(taskFiles,taskDirectory,id,clock());return true;},
     autoResumeStatus(){return autoResume?.status()||null;},
     autoResumeStatusAll(){return autoResume?.statusAll()||[];},

@@ -42,8 +42,8 @@ sekmelerinde çalıştırır, sonuç aynı sohbete döner.
 
 | Araç | Girdi | Çıktı |
 | --- | --- | --- |
-| `pc_codex_task_start` | `projectRoot` (izinli kök), `title` (≤80), `prompt` (≤64 KiB), `effort` (`high`/`medium`/`light`, varsayılan `high`), `maxSubagents` (0–4, varsayılan 3), `timeoutMinutes` (1–240, varsayılan 60) | `taskId`, `state` |
-| `pc_codex_task_wait` | `taskId`, `waitSeconds` (1–50, varsayılan 45) | `state`, `elapsedSeconds`, `subagentsStarted`, `activeTabs`; bitince `finalMessage` (≤32 KiB) ya da `error` |
+| `pc_codex_task_start` | `projectRoot` (izinli kök), `title` (≤80), `prompt` (≤64 KiB), `worker` (`codex`/`antigravity`, varsayılan `codex`), `effort` (`high`/`medium`/`light`, varsayılan `high`), `maxSubagents` (0–4, varsayılan 3), `timeoutMinutes` (1–240, varsayılan 60) | `taskId`, `state`, `worker` |
+| `pc_codex_task_wait` | `taskId`, `waitSeconds` (1–50, varsayılan 45) | `worker`, `state`, `elapsedSeconds`, `subagentsStarted`, `activeTabs`; bitince `finalMessage` (≤32 KiB) ya da `error` |
 | `pc_codex_task_list` | — | son 20 görev: kimlik, başlık, durum, zamanlar (görev metni yok) |
 | `pc_codex_task_cancel` | `taskId` | `state: cancelled` |
 | `pc_codex_task_logs` | `taskId`, `cursor` | mevcut iş günlüğü sayfalaması ve gizli anahtar maskesi |
@@ -129,6 +129,17 @@ Canlı (yayın öncesi):
 3. Görev ortasında Durdur: `codex.exe` kalmaz.
 4. Görev çalışırken Feno güncellemesi: güncelleme görev bitene kadar bekler.
 5. 5 sekme doluyken başlatma: `pc_codex_tabs_full`.
+
+## Antigravity (Gemini) işçisi
+
+ChatGPT/Codex kota sınırı dolduğunda ya da kullanıcı Gemini istediğinde `pc_codex_task_start` aracına `worker: "antigravity"` verilebilir (varsayılan `codex`tir; eski kayıtlar `codex` sayılır).
+
+- **Çalıştırılabilir:** Önce `PATH` içinde `agy.exe`, yoksa `%LOCALAPPDATA%\agy\bin\agy.exe` aranır; bulunamazsa `pc_antigravity_not_installed` döner.
+- **Ön koşullar:** ChatGPT `/healthz`, sekme bütçesi ve Codex model kataloğu aranmaz. Alt ajan yoktur (`maxSubagents=0`; `FENO_REQUIRED_SUBAGENTS > 0` ise `pc_invalid_argument`).
+- **Model eşlemesi:** `high → gemini-4-neon-high`, `medium → gemini-4-neon-medium`, `light → gemini-4-neon-low`.
+- **Komut ve devam:** Görev metni yine görev klasöründeki `gorev.md` (devam turlarında `devam.md`) dosyasına yazılır; `agy.exe` proje kökünde `-p "<dosyayı oku ve uygula>" --model <model> --dangerously-skip-permissions --output-format json --print-timeout 0 --add-dir <görev klasörü>` ile çalıştırılır. Devam turları ve yeniden başlatma sonrası devam `--conversation <sessionId>` bayrağıyla yapılır.
+- **Çıktı ve hatalar:** Stdout'taki tek JSON çıktısından `response` alanı UTF-8 olarak `son.md` dosyasına, `conversation_id` alanı `sessionId` olarak kayda yazılır ve mevcut `FENO_DURUM` (`TAMAM` / `EKSIK` / `BEKLE`, tek tamamlama devamı, kendi kimliğini bekleme) kuralları aynen işler. Giriş/kimlik doğrulama hatasında `pc_antigravity_not_signed_in`, diğer sıfır dışı çıkışlarda `Antigravity exit code N` döner.
+- **Ortak yaşam döngüsü:** Eşzamanlılık sınırı (2), proje başına tek görev, `run.lock`, iptal, zaman aşımı, Auto Resume ve launcher etkinlik/onay görünümü (işçi adı: Codex / Antigravity) iki işçi için ortaktır.
 
 ## Platform
 

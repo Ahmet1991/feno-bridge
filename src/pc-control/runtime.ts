@@ -11,7 +11,7 @@ import type {PcProfileId} from './types';
 import {createPcRequestLog} from './request-log';
 import {createPcJobHistory} from './job-history';
 import {createUserChromeClient} from './chrome';
-import {createCodexTaskManager,readBundledCodexTaskCatalog,resolveCodexTaskExecutable} from './codex-tasks';
+import {createCodexTaskManager,readBundledCodexTaskCatalog,resolveAntigravityTaskExecutable,resolveCodexTaskExecutable} from './codex-tasks';
 import {augmentNativeModelCatalog} from '../model-catalog';
 import {readCodexModelContextOverride} from '../codex-integration';
 import {readLauncherBrowserHostDescriptor} from '../launcher-browser-host';
@@ -70,6 +70,7 @@ export function createDefaultPcRuntime(){
         }catch{return null;}
       },
       executable:resolveCodexTaskExecutable,
+      antigravityExecutable:resolveAntigravityTaskExecutable,
       // Use the same augmentation as /v1/models and the offline source used by
       // smoke-codex-catalog. Pin V1 to make the depth limit effective.
       catalog:executable=>augmentNativeModelCatalog(readBundledCodexTaskCatalog(executable),

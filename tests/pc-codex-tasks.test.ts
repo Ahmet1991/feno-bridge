@@ -3,7 +3,7 @@ import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,existsSync} from
 import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
-import {buildCodexTaskCommand,codexTaskTabBudget,codexTaskWaitsOnItself,createCodexTaskManager,filterCodexTaskCatalog} from '../src/pc-control/codex-tasks';
+import {buildAntigravityTaskCommand,buildCodexTaskCommand,codexTaskTabBudget,codexTaskWaitsOnItself,createCodexTaskManager,filterCodexTaskCatalog,resolveAntigravityTaskExecutable} from '../src/pc-control/codex-tasks';
 import {PcAuthorizer} from '../src/pc-control/authorization';
 import {PC_FULL_PERMISSIONS} from '../src/pc-control/types';
 import type {PcCommandSpec} from '../src/pc-control/jobs';
@@ -60,9 +60,12 @@ function fixture(options:Partial<Parameters<typeof createCodexTaskManager>[0]>={
   const make=()=>createCodexTaskManager({directory,files,acquireLock:(path:string)=>{
     if(locks.has(path))throw Object.assign(Error('busy'),{code:'pc_resource_busy'});locks.add(path);return {close(){locks.delete(path);}};
   },health:async()=>health,activeTabs:async()=>tabs,executable:()=>installed?{command:'fixture.exe'}:undefined,
+  antigravityExecutable:()=>installed?{command:'agy.exe'}:undefined,
   catalog:()=>catalog,port:()=>17841,isGitRepo:()=>true,clock:()=>now,minuteMs:50,heartbeatMs:10,
-  spawn:(s,cwd,stdout,stderr)=>{spec=s;launches.push({spec:s,cwd});output=stdout;errorOutput=stderr;alive=true;const exited=new Promise<{exitCode:number}>(resolve=>{complete=r=>{alive=false;resolve(r);};});
-    return {pid:1234,exited,terminate(){stopCount++;complete({exitCode:1});}};},...options});
+  spawn:(s,cwd,stdout,stderr)=>{spec=s;launches.push({spec:s,cwd});output=stdout;errorOutput=stderr;alive=true;
+    let resolveLaunch!:(r:{exitCode:number})=>void;
+    const exited=new Promise<{exitCode:number}>(resolve=>{resolveLaunch=r=>{alive=false;resolve(r);};complete=resolveLaunch;});
+    return {pid:1234,exited,terminate(){stopCount++;resolveLaunch({exitCode:1});}};},...options});
   const manager=make(),input={projectRoot:directory,title:'fixture',prompt:'private prompt'};
   return {directory,files,make,manager,input,setHealth:(v:boolean)=>health=v,setInstalled:(v:boolean)=>installed=v,setTabs:(v:number|null)=>tabs=v,
     tick:()=>{now+=1000;},complete:(code=0)=>complete({exitCode:code}),write:(s:string)=>output(Buffer.from(s)),
@@ -590,4 +593,211 @@ test('a failed exit observation keeps the task busy until its process is gone, t
     // Both tasks can start within one millisecond, so find the new one by id, not list order.
     expect(f.manager.list().find(task=>task.taskId===next.taskId)).toMatchObject({state:'running'});
   }finally{processAlive=false;await f.cleanup();}
+});
+
+test('antigravity executable resolver checks PATH first, then LOCALAPPDATA fallback',()=>{
+  expect(resolveAntigravityTaskExecutable(()=>'C:\\tools\\agy.exe',{LOCALAPPDATA:'C:\\Users\\test\\AppData\\Local'},()=>true))
+    .toEqual({command:'C:\\tools\\agy.exe'});
+  const fallback=join('C:\\Users\\test\\AppData\\Local','agy','bin','agy.exe');
+  expect(resolveAntigravityTaskExecutable(()=>null,{LOCALAPPDATA:'C:\\Users\\test\\AppData\\Local'},p=>p===fallback))
+    .toEqual({command:fallback});
+  expect(resolveAntigravityTaskExecutable(()=>null,{LOCALAPPDATA:'C:\\Users\\test\\AppData\\Local'},()=>false)).toBeUndefined();
+  expect(resolveAntigravityTaskExecutable(()=>null,{},()=>true)).toBeUndefined();
+});
+
+test('antigravity command builder maps effort to Gemini 4 Neon models and supports resume with --conversation',()=>{
+  const directory=join('D:/','tasks','abc');
+  const high=buildAntigravityTaskCommand({command:'agy.exe'},{directory,effort:'high'});
+  expect(high.command).toBe('agy.exe');
+  expect(high.stdinFile).toBeUndefined();
+  expect(high.args).toEqual([
+    '-p','Görev talimatını şu dosyadan oku ve eksiksiz uygula: '+join(directory,'gorev.md'),
+    '--model','gemini-4-neon-high',
+    '--dangerously-skip-permissions',
+    '--output-format','json',
+    '--print-timeout','0',
+    '--add-dir',directory,
+  ]);
+  const medium=buildAntigravityTaskCommand({command:'agy.exe'},{directory,effort:'medium'});
+  expect(medium.args).toContain('gemini-4-neon-medium');
+  const light=buildAntigravityTaskCommand({command:'agy.exe'},{directory,effort:'light'});
+  expect(light.args).toContain('gemini-4-neon-low');
+  const resumed=buildAntigravityTaskCommand({command:'agy.exe'},{directory,effort:'high',sessionId});
+  expect(resumed.args).toEqual([
+    '-p','Görev devam talimatını şu dosyadan oku ve eksiksiz uygula: '+join(directory,'devam.md'),
+    '--model','gemini-4-neon-high',
+    '--dangerously-skip-permissions',
+    '--output-format','json',
+    '--print-timeout','0',
+    '--add-dir',directory,
+    '--conversation',sessionId,
+  ]);
+});
+
+test('antigravity task parses JSON output into UTF-8 son.md and sessionId, completes on TAMAM, and ignores ChatGPT health/catalog',async()=>{
+  let catalogCalls=0,tabCalls=0;
+  const f=fixture({
+    catalog:()=>{catalogCalls++;throw new Error('catalog must not be called for antigravity');},
+    activeTabs:async()=>{tabCalls++;return 5;},
+  });
+  try{
+    f.setHealth(false);
+    const started=await f.manager.start({...f.input,worker:'antigravity',effort:'medium',maxSubagents:3});
+    expect(started).toMatchObject({state:'running',worker:'antigravity',maxSubagents:0,activeTabs:null});
+    expect(catalogCalls).toBe(0);
+    expect(tabCalls).toBe(0);
+    const taskDir=join(f.directory,'codex-tasks',started.taskId);
+    expect(existsSync(join(taskDir,'models.json'))).toBe(false);
+    expect(f.launches).toHaveLength(1);
+    expect(f.spec.command).toBe('agy.exe');
+    expect(f.spec.args).toContain('gemini-4-neon-medium');
+    expect(f.spec.args).toContain('--add-dir');
+    expect(f.spec.args).toContain(taskDir);
+    expect(f.manager.list()[0]).toMatchObject({taskId:started.taskId,worker:'antigravity',state:'running'});
+    const response='İşlem tamamlandı: şğıöüçŞĞİÖÜÇ\nFENO_DURUM: TAMAM';
+    f.write(JSON.stringify({conversation_id:sessionId,status:'completed',response,duration_seconds:1.2,num_turns:1}));
+    f.complete(0);
+    const waited=await f.manager.wait(started.taskId,1);
+    expect(waited).toMatchObject({worker:'antigravity',state:'completed',attempts:0,activeTabs:null,finalMessage:response});
+    expect(readFileSync(join(taskDir,'son.md'),'utf8')).toBe(response);
+    const saved=JSON.parse(readFileSync(join(taskDir,'state.json'),'utf8'));
+    expect(saved.worker).toBe('antigravity');
+    expect(saved.sessionId).toBe(sessionId);
+    expect(tabCalls).toBe(0);
+  }finally{await f.cleanup();}
+});
+
+test('antigravity EKSIK triggers a single completion resume with --conversation and devam.md',async()=>{
+  const f=fixture();
+  try{
+    f.setHealth(false);
+    const started=await f.manager.start({...f.input,worker:'antigravity'});
+    const taskDir=join(f.directory,'codex-tasks',started.taskId);
+    f.write(JSON.stringify({conversation_id:sessionId,status:'completed',response:'İlk tur eksik.\nFENO_DURUM: EKSIK - test eksik'}));
+    f.complete(0);
+    await until(()=>f.launches.length===2);
+    const second=f.launches[1]!.spec;
+    expect(second.args).toContain('--conversation');
+    expect(second.args).toContain(sessionId);
+    expect(second.args[1]).toContain(join(taskDir,'devam.md'));
+    expect(readFileSync(join(taskDir,'devam.md'),'utf8')).toContain('eksikleri tamamla');
+    expect(readFileSync(join(taskDir,'son-onceki.md'),'utf8')).toContain('İlk tur eksik.');
+    f.write(JSON.stringify({conversation_id:sessionId,status:'completed',response:'Eksikler tamamlandı.\nFENO_DURUM: TAMAM'}));
+    f.complete(0);
+    expect(await f.manager.wait(started.taskId,1)).toMatchObject({worker:'antigravity',state:'completed',attempts:1,finalMessage:'Eksikler tamamlandı.\nFENO_DURUM: TAMAM'});
+  }finally{await f.cleanup();}
+});
+
+test('antigravity preflight rejects missing executable and requiredSubagents > 0',async()=>{
+  const f=fixture();
+  try{
+    f.setHealth(false);
+    await expect(f.manager.start({...f.input,worker:'antigravity',prompt:'FENO_REQUIRED_SUBAGENTS: 1\nDo work'})).rejects.toThrow('pc_invalid_argument');
+    f.setInstalled(false);
+    await expect(f.manager.start({...f.input,worker:'antigravity'})).rejects.toThrow('pc_antigravity_not_installed');
+    expect(f.launches).toHaveLength(0);
+  }finally{await f.cleanup();}
+});
+
+test('antigravity handles non-zero exit, invalid JSON, and sign-in errors',async()=>{
+  const f=fixture();
+  try{
+    f.setHealth(false);
+    const failedExit=await f.manager.start({...f.input,worker:'antigravity'});
+    f.writeError('unexpected failure\n');
+    f.complete(2);
+    expect(await f.manager.wait(failedExit.taskId,1)).toMatchObject({worker:'antigravity',state:'failed',error:'Antigravity exit code 2'});
+
+    const authFail=await f.manager.start({...f.input,worker:'antigravity'});
+    f.writeError('Please sign in to view account usage\n');
+    f.complete(1);
+    expect(await f.manager.wait(authFail.taskId,1)).toMatchObject({worker:'antigravity',state:'failed',error:'pc_antigravity_not_signed_in'});
+
+    const badJson=await f.manager.start({...f.input,worker:'antigravity'});
+    f.write('not valid json');
+    f.complete(0);
+    expect(await f.manager.wait(badJson.taskId,1)).toMatchObject({worker:'antigravity',state:'failed',error:'pc_codex_task_incomplete'});
+  }finally{await f.cleanup();}
+});
+
+test('antigravity restart-resume continues with --conversation even when ChatGPT health is false',async()=>{
+  const f=fixture();
+  try{
+    const id=randomUUID(),dir=join(f.directory,'codex-tasks',id),now=Date.now();
+    mkdirSync(dir,{recursive:true});
+    writeFileSync(join(dir,'son.md'),'yarım rapor\n');writeFileSync(join(dir,'log.txt'),'');
+    writeFileSync(join(dir,'state.json'),JSON.stringify({taskId:id,title:'agy restart',worker:'antigravity',state:'running',pid:999999,
+      startedAt:now-60000,updatedAt:now-5000,endedAt:null,subagentsStarted:0,attempts:0,timeoutMinutes:60,effort:'light',maxSubagents:0,
+      projectRoot:f.directory,sessionId}));
+    const launches:{spec:PcCommandSpec;cwd:string}[]=[];
+    let complete!:(r:{exitCode:number})=>void;
+    let out!:(b:Buffer)=>void;
+    const manager=createCodexTaskManager({
+      directory:f.directory,files:f.files,acquireLock:()=>({close(){}}),
+      health:async()=>false,activeTabs:async()=>null,
+      executable:()=>undefined,antigravityExecutable:()=>({command:'agy.exe'}),
+      catalog:()=>{throw new Error('no catalog');},port:()=>17841,
+      resumeAfterRestart:true,restartHealthWaitMs:50,restartHealthPollMs:5,heartbeatMs:10,
+      spawn:(s,cwd,stdout)=>{launches.push({spec:s,cwd});out=stdout;return {pid:2345,exited:new Promise(r=>{complete=r;}),terminate(){complete({exitCode:1});}};},
+    });
+    try{
+      await manager.restartResumed;
+      expect(launches).toHaveLength(1);
+      expect(launches[0]!.spec.command).toBe('agy.exe');
+      expect(launches[0]!.spec.args).toContain('--conversation');
+      expect(launches[0]!.spec.args).toContain(sessionId);
+      expect(launches[0]!.spec.args).toContain('gemini-4-neon-low');
+      out(Buffer.from(JSON.stringify({conversation_id:sessionId,status:'completed',response:'Devam bitti\nFENO_DURUM: TAMAM'})));
+      complete({exitCode:0});
+      expect(await manager.wait(id,1)).toMatchObject({worker:'antigravity',state:'completed'});
+    }finally{await manager.interrupt();}
+  }finally{await f.cleanup();}
+});
+
+test('omitting worker preserves exact codex path, arguments, and default worker value',async()=>{
+  const f=fixture();
+  try{
+    const task=await f.manager.start(f.input);
+    expect(task).toMatchObject({worker:'codex',state:'running'});
+    expect(f.spec.command).toBe('fixture.exe');
+    expect(f.spec.args[0]).toBe('exec');
+    expect(f.spec.stdinFile).toBe(join(f.directory,'codex-tasks',task.taskId,'gorev.md'));
+    expect(f.manager.list()[0]).toMatchObject({taskId:task.taskId,worker:'codex'});
+    f.succeed();
+    expect(await f.manager.wait(task.taskId,1)).toMatchObject({worker:'codex',state:'completed'});
+  }finally{await f.cleanup();}
+});
+
+test('codex and antigravity share concurrency limit and per-project exclusivity',async()=>{
+  const f=fixture();
+  const rootA=join(f.directory,'projA'),rootB=join(f.directory,'projB'),rootC=join(f.directory,'projC');
+  mkdirSync(rootA,{recursive:true});mkdirSync(rootB,{recursive:true});mkdirSync(rootC,{recursive:true});
+  try{
+    const a=await f.manager.start({projectRoot:rootA,title:'codex-a',prompt:'do a'});
+    await expect(f.manager.start({projectRoot:rootA,title:'agy-a',prompt:'do a',worker:'antigravity'})).rejects.toThrow('pc_codex_project_busy');
+    const b=await f.manager.start({projectRoot:rootB,title:'agy-b',prompt:'do b',worker:'antigravity'});
+    expect(a.worker).toBe('codex');
+    expect(b.worker).toBe('antigravity');
+    expect(f.manager.activeCount()).toBe(2);
+    await expect(f.manager.start({projectRoot:rootC,title:'agy-c',prompt:'do c',worker:'antigravity'})).rejects.toThrow('pc_codex_busy');
+  }finally{await f.cleanup();}
+});
+
+test('MCP pc_codex_task_start accepts worker antigravity and documents it',async()=>{
+  if(process.platform!=='win32')return;
+  const auth=new PcAuthorizer({profileId:'pc2-normal'});
+  const f=fixture();
+  f.setHealth(false);
+  const server=new McpServer({name:'task-fixture',version:'1'});
+  registerPcTools(server,{authorizer:auth,host:{codexTasks:f.manager} as unknown as PcHost});
+  const [ct,st]=InMemoryTransport.createLinkedPair(),client=new Client({name:'fixture',version:'1'});
+  try{
+    await server.connect(st);await client.connect(ct);
+    const startTool=(await client.listTools()).tools.find(t=>t.name==='pc_codex_task_start');
+    expect(startTool?.description).toContain('worker antigravity runs the task with Google Antigravity CLI (Gemini 4 Neon) instead of Codex');
+    auth.setGrantFromLocalApproval({id:randomUUID(),profileId:'pc2-normal',expiresAt:null,roots:[f.directory],allowedApps:[],permissions:['jobs','codex.tasks']});
+    const started=await client.callTool({name:'pc_codex_task_start',arguments:{...f.input,worker:'antigravity'}});
+    expect(started.structuredContent).toMatchObject({ok:true,data:{state:'running',worker:'antigravity',maxSubagents:0}});
+    expect(f.spec.command).toBe('agy.exe');
+  }finally{await client.close();await server.close();await f.cleanup();}
 });

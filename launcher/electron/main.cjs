@@ -1467,10 +1467,11 @@ async function start() {
       pcService = createPcLauncherService({
         profile: { ...LAUNCHER_PROFILE, userData: launcherUserData }, bunPath,
         confirmCodexTaskLocally: async (request, signal) => {
+          const workerLabel = request.worker === 'antigravity' ? 'Antigravity' : 'Codex';
           const response = await dialog.showMessageBox({
-            type: 'warning', title: 'Feno Bridge — Sohbetten Codex görevi',
+            type: 'warning', title: `Feno Bridge — Sohbetten ${workerLabel} görevi`,
             message: request.title,
-            detail: `Klasör: ${request.projectRoot}\nAlt ajan sınırı: ${request.maxSubagents}\nSüre sınırı: ${request.timeoutMinutes} dakika\n\nGörev metni:\n${request.promptPreview}`,
+            detail: `İşçi: ${workerLabel}\nKlasör: ${request.projectRoot}\nAlt ajan sınırı: ${request.maxSubagents}\nSüre sınırı: ${request.timeoutMinutes} dakika\n\nGörev metni:\n${request.promptPreview}`,
             buttons: ['Başlat', 'Reddet'], defaultId: 1, cancelId: 1, noLink: true, signal,
           });
           return !signal.aborted && response.response === 0;
