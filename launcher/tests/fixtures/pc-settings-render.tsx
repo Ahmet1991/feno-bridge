@@ -21,6 +21,11 @@ process.stdout.write('\n'+renderToStaticMarkup(<PcSettings api={undefined} platf
   initialStatus={{...base,pcCodexTasks:true,antigravityInstalled:true,antigravityQuota:{error:'not_signed_in'}}}/>));
 process.stdout.write('\n'+renderToStaticMarkup(<PcSettings api={undefined} platform="win32"
   initialStatus={{...base,pcCodexTasks:true,antigravityInstalled:true,antigravityQuota:{fiveHourPercent:15,fiveHourResetAt:'2026-12-05T11:53:37Z',weeklyPercent:95,weeklyResetAt:'2026-12-12T06:53:37Z',checkedAt:Date.now()}}}/>));
+process.stdout.write('\nALL_ALLOWED_HTML:'+renderToStaticMarkup(<PcSettings api={undefined} platform="win32"
+  initialStatus={{...base,enabled:true,fullAccess:true,expiresAt:null,roots:['C:\\'],allowAllSupported:true,chromeAvailable:true,
+    chrome:{enabled:true,connected:true,version:'1.0'},pcCodexTasks:true,pcCodexTasksConfirm:false,pcCodexTasksAutoResume:true,
+    pcCodexTasksAntigravity:true,antigravityInstalled:true,
+    antigravityQuota:{fiveHourPercent:82,fiveHourResetAt:'2026-12-05T11:53:37Z',weeklyPercent:95,weeklyResetAt:'2026-12-12T06:53:37Z',checkedAt:Date.now()}}}/>));
 
 const formatted=formatAntigravityQuota({
   fiveHourPercent:82,fiveHourResetAt:'2026-12-05T11:53:37Z',
