@@ -15,6 +15,7 @@ import {
   currentChatGptEnvironmentWorkspaceRoots,
   hasCurrentChatGptEnvironmentContext,
   hasRawChatGptEnvironmentContextDeclaringCwd,
+  rawChatGptEnvironmentClaims,
   unattributedChatGptEnvironmentMessages,
   isChatGptCompactedTurnStart,
   isChatGptCompactionContinuation,
@@ -257,8 +258,17 @@ export class ChatGptThreadEnvironmentStore {
       }
       // Only a current native rollout can supersede an unrecognized historical envelope. Without
       // that proof, do not turn arbitrary history or an invalid update into cached authority.
-      if (hasRawChatGptEnvironmentContextDeclaringCwd(parsed)) throw error;
       const sameThread = this.get(identity.threadId);
+      if (hasRawChatGptEnvironmentContextDeclaringCwd(parsed)) {
+        // 05.12: Codex 0.167's inline auto-compaction appends its summarization prompt as an
+        // untagged user message, so no envelope is current while history still holds this
+        // thread's original one; every Feno task near a full context failed with "missing cwd".
+        // Accept only a request with no current envelope whose historical envelopes each restate
+        // the authority this thread already proved. A current claim still needs rollout proof, and
+        // anything else is an unrecognized claim that fails closed.
+        const claims = sameThread && !hasCurrentContext ? rawChatGptEnvironmentClaims(parsed) : undefined;
+        if (!sameThread || !claims?.length || !claims.every(claim => sameAuthority(claim, { ...sameThread, tools: [] }))) throw error;
+      }
       if (sameThread) assertDeclaredRootsWithinAuthority(
         currentChatGptEnvironmentWorkspaceRoots(parsed),
         sameThread.roots,
